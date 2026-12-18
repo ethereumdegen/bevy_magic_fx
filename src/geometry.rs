@@ -18,13 +18,91 @@ pub fn needs_mesh(style: MagicFxStyle) -> bool {
     )
 }
 
+/// Attach to an effect root to reconstruct its Trail layers without frame history.
+/// Supply the current world-space motion at the sampled pose, including after a
+/// seek or teleport. Acceleration is assumed constant over the trail's lifetime.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct MagicFxTrajectory {
+    /// Current velocity in world units per second.
+    pub velocity: Vec3,
+    /// Acceleration in world units per second squared.
+    pub acceleration: Vec3,
+}
+
+/// Dynamic, disconnected segments for `MagicFxStyle::Lines`. Coordinates are
+/// layer-local, so an identity pose can take world-space terrain samples directly.
+/// One mesh per layer, independent of the number of paths in the batch.
+#[derive(Component, Default)]
+pub struct MagicFxLines(Vec<Segment>);
+
+struct Segment {
+    ends: [Vec3; 2],
+    colors: [LinearRgba; 2],
+}
+
+impl MagicFxLines {
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn line(&mut self, start: Vec3, end: Vec3, color: Color) {
+        self.line_gradient(start, end, color, color);
+    }
+
+    pub fn line_gradient(&mut self, start: Vec3, end: Vec3, from: Color, to: Color) {
+        if start != end && start.is_finite() && end.is_finite() {
+            self.0.push(Segment {
+                ends: [start, end],
+                colors: [from.to_linear(), to.to_linear()],
+            });
+        }
+    }
+}
+
+/// A dynamic batch of camera-facing quads for `MagicFxStyle::Sprites`.
+/// Refill on the root before `MagicFxSet`; layers share the point data,
+/// but each has its own mesh, texture, width, tint and animation tracks.
+#[derive(Component, Default)]
+pub struct MagicFxSprites(Vec<SpritePoint>);
+
+struct SpritePoint {
+    center: Vec3,
+    scale: Vec2,
+    tint: LinearRgba,
+}
+
+impl MagicFxSprites {
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Layer-local center and XY multipliers of the recipe's full `geometry.width`.
+    pub fn sprite(&mut self, center: Vec3, scale: Vec2, tint: Color) {
+        if center.is_finite() && scale.is_finite() && scale.min_element() > 0. {
+            self.0.push(SpritePoint {
+                center,
+                scale,
+                tint: tint.to_linear(),
+            });
+        }
+    }
+}
+
 /// Geometry parameters for one layer. Unused settings can be omitted from RON.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Geometry {
     /// Full strip width, sprite size or spark thickness.
     pub width: f32,
-    /// Beam: draw a traveling flare instead of a continuous tether. Use both
+    /// Beam or Arc: draw a traveling flare instead of a continuous tether. Use both
     /// layers together for a pulse over a persistent beam.
     pub pulse: bool,
     /// Arc/lightning subdivisions and maximum trail segment count.
@@ -32,6 +110,8 @@ pub struct Geometry {
     /// Trail: how long a sample remains in world space.
     pub trail_seconds: f32,
     /// Ribbon: ordered layer-local polyline, including both endpoints.
+    /// Emitter: optional local launch offsets. Particles cycle through the
+    /// offsets and fly radially outward instead of from the upper hemisphere.
     pub points: Vec<Vec3>,
     /// Arc: signed midpoint displacement toward local +Y, or +X for vertical arcs.
     pub arc_height: f32,
@@ -41,7 +121,7 @@ pub struct Geometry {
     pub branches: usize,
     /// Lightning: reshuffles per second; zero freezes the pattern.
     pub flicker_hz: f32,
-    /// Orbit radius or ground decal half-extent.
+    /// Orbit radius, trail or disc outer radius, or ground decal half-extent.
     pub radius: f32,
     /// Orbit sprite count or number of sparks per emitter burst.
     pub count: usize,
@@ -51,7 +131,9 @@ pub struct Geometry {
     pub speed: f32,
     /// Emitter: acceleration toward local -Y, in units per second squared.
     pub gravity: f32,
-    /// GroundDecal: lift from the local XZ plane to avoid z-fighting.
+    /// GroundDisc: inner radius in layer-local units, zero for a solid circle.
+    pub inner_radius: f32,
+    /// GroundDecal and GroundDisc: lift from local XZ to avoid z-fighting.
     pub decal_offset: f32,
 }
 
@@ -72,6 +154,7 @@ impl Default for Geometry {
             angular_speed: 2.0,
             speed: 4.0,
             gravity: 9.81,
+            inner_radius: 0.,
             decal_offset: 0.005,
         }
     }
@@ -129,16 +212,36 @@ impl Geometry {
 
     pub fn validate_for(&self, style: MagicFxStyle) -> Result<(), String> {
         self.validate()?;
+        if style == MagicFxStyle::GroundDisc
+            && (self.segments < 3 || !(0.0..self.radius).contains(&self.inner_radius))
+        {
+            return Err(
+                "GroundDisc needs at least 3 segments and 0 <= inner_radius < radius".into(),
+            );
+        }
         if matches!(style, MagicFxStyle::Ribbon) && self.points.is_empty() {
             return Err("Ribbon requires at least two geometry.points".into());
+        }
+        if style == MagicFxStyle::Emitter
+            && self
+                .points
+                .iter()
+                .any(|point| point.try_normalize().is_none())
+        {
+            return Err("Emitter launch offsets must have a nonzero direction".into());
         }
         Ok(())
     }
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct GeometryFrame {
+pub(crate) struct GeometryFrame<'a> {
     pub root: GlobalTransform,
+    pub trajectory: Option<&'a MagicFxTrajectory>,
+    pub lines: Option<&'a MagicFxLines>,
+    pub sprites: Option<&'a MagicFxSprites>,
+    pub sweep: Option<f32>,
+    pub inner_radius: Option<f32>,
     pub target: Option<Vec3>,
     pub camera: Option<Vec3>,
     pub age: f32,
@@ -149,6 +252,7 @@ pub(crate) struct GeometryFrame {
 #[derive(Component, Default)]
 pub(crate) struct GeometryState {
     generated: Option<(MagicFxStyle, AssetId<Mesh>)>,
+    disc: Option<(f32, u32)>,
     history: VecDeque<(f32, Vec3)>,
     path: Vec<Vec3>,
 }
@@ -165,12 +269,43 @@ impl GeometryState {
         &mut self,
         config: &Geometry,
         style: MagicFxStyle,
-        frame: GeometryFrame,
+        frame: GeometryFrame<'_>,
         transform: &mut Transform,
         mesh: &mut Mesh3d,
         meshes: &mut Assets<Mesh>,
     ) -> bool {
         use MagicFxStyle::*;
+        if style == GroundDisc {
+            let inner = frame.inner_radius.unwrap_or(config.inner_radius);
+            if !(0.0..config.radius).contains(&inner) {
+                return false;
+            }
+            // Geometry is unit-sized. Moving, scaling and scrubbing a marker
+            // never rebuilds its mesh; only changing the hole or resolution does.
+            let hole = inner / config.radius;
+            let segments = config.segments as u32;
+            if self.generated != Some((style, mesh.0.id()))
+                || self.disc != Some((hole, segments))
+                || !meshes.contains(&mesh.0)
+            {
+                let shape = if hole == 0. {
+                    Circle::new(1.).mesh().resolution(segments).build()
+                } else {
+                    Annulus::new(hole, 1.).mesh().resolution(segments).build()
+                };
+                mesh.0 = meshes.add(shape);
+                self.generated = Some((style, mesh.0.id()));
+                self.disc = Some((hole, segments));
+            }
+            transform.translation += transform.rotation * Vec3::Y * config.decal_offset;
+            transform.rotation *= Quat::from_rotation_x(-FRAC_PI_2);
+            transform.scale = Vec3::new(
+                transform.scale.x * config.radius,
+                transform.scale.z * config.radius,
+                1.,
+            );
+            return true;
+        }
         let quad = matches!(style, Beam | GroundDecal);
         let world = if quad {
             frame.root
@@ -213,23 +348,57 @@ impl GeometryState {
                 let end = endpoint.unwrap();
                 let axis = end.normalize();
                 let up = (Vec3::Y - axis * axis.y).normalize_or(Vec3::X);
-                self.path.reserve(config.segments + 1);
-                for i in 0..=config.segments {
-                    let t = i as f32 / config.segments as f32;
-                    self.path
-                        .push(end * t + up * (4.0 * t * (1.0 - t) * config.arc_height));
+                let point = |t: f32| end * t + up * (4.0 * t * (1.0 - t) * config.arc_height);
+                if config.pulse {
+                    let center = point(frame.progress);
+                    let (_, vertical, _) = billboard_axes(center, camera);
+                    let half = vertical * (0.5 * config.width);
+                    self.path.extend([center - half, center + half]);
+                } else {
+                    self.path.reserve(config.segments + 1);
+                    for i in 0..=config.segments {
+                        self.path.push(point(i as f32 / config.segments as f32));
+                    }
+                }
+            }
+            Trail if let Some(angle) = frame.sweep => {
+                self.clear_history();
+                if !angle.is_finite() || angle.abs() < 1e-6 {
+                    return false;
                 }
             }
             Trail => {
-                self.sample_trail(frame.age, world.translation(), config);
-                if self.history.len() < 2 {
-                    return false;
+                if let Some(motion) = frame.trajectory {
+                    self.clear_history();
+                    let span = frame.age.min(config.trail_seconds);
+                    if span <= 0.0 || !world.translation().is_finite() {
+                        return false;
+                    }
+                    // Relative to the current head, p(-t) = -v*t + a*t²/2.
+                    // Transform displacements, not positions: this also avoids
+                    // subtracting large world coordinates after a distant snap.
+                    let drift = inverse.transform_vector3(motion.velocity) * span;
+                    let bend = inverse.transform_vector3(motion.acceleration) * (0.5 * span * span);
+                    let extent_squared = drift.length_squared() + bend.length_squared();
+                    if !extent_squared.is_finite() || extent_squared < 1e-12 {
+                        return false;
+                    }
+                    self.path.reserve(config.segments + 1);
+                    for i in (0..=config.segments).rev() {
+                        let t = i as f32 / config.segments as f32;
+                        self.path.push((bend * t - drift) * t);
+                    }
+                } else {
+                    self.sample_trail(frame.age, world.translation(), config);
+                    if self.history.len() < 2 {
+                        return false;
+                    }
+                    self.path.extend(
+                        self.history
+                            .iter()
+                            .map(|&(_, p)| inverse.transform_point3(p)),
+                    );
                 }
-                self.path.extend(
-                    self.history
-                        .iter()
-                        .map(|&(_, p)| inverse.transform_point3(p)),
-                );
             }
             Ribbon if config.points.len() < 2 => return false,
             GroundDecal => {
@@ -243,8 +412,10 @@ impl GeometryState {
                 );
             }
             Emitter if frame.progress >= 1.0 => return false,
-            Orbit | Emitter | Ribbon | Lightning => (),
-            Standard | Billboard | BillboardVertically => return false,
+            Lines if frame.lines.is_none_or(MagicFxLines::is_empty) => return false,
+            Sprites if frame.sprites.is_none_or(MagicFxSprites::is_empty) => return false,
+            Orbit | Emitter | Ribbon | Lightning | Lines | Sprites => (),
+            Standard | Billboard | BillboardVertically | GroundDisc => return false,
         }
 
         // Never edit the original handle: a legacy beam may reference a mesh
@@ -261,9 +432,41 @@ impl GeometryState {
             return true;
         }
         let mut asset = meshes.get_mut(&mesh.0).unwrap();
-        let mut surface = Surface::take(&mut asset);
         let width = config.width;
+        if style == Lines {
+            let quads = frame.lines.unwrap().0.iter().map(|segment| {
+                let [a, b] = segment.ends;
+                let axis = (b - a).normalize_or(Vec3::Y);
+                let right = strip_right(axis, a, camera);
+                let delta = right * (width * 0.5);
+                (
+                    [a - delta, a + delta, b - delta, b + delta],
+                    right.cross(axis),
+                    segment.colors,
+                )
+            });
+            Surface::quads(&mut asset, quads);
+            return true;
+        }
+        if style == Sprites {
+            let quads = frame.sprites.unwrap().0.iter().map(|point| {
+                let p = point.center;
+                let (right, up, normal) = billboard_axes(p, camera);
+                let half = point.scale * (width * 0.5);
+                let x = right * half.x;
+                let y = up * half.y;
+                (
+                    [p - x - y, p + x - y, p - x + y, p + x + y],
+                    normal,
+                    [point.tint; 2],
+                )
+            });
+            Surface::quads(&mut asset, quads);
+            return true;
+        }
+        let mut surface = Surface::take(&mut asset);
         match style {
+            Trail if let Some(angle) = frame.sweep => surface.sector(config, angle),
             Trail => surface.strip(&self.path, camera, 0.0, width),
             Ribbon => surface.strip(&config.points, camera, width, width),
             Arc => surface.strip(&self.path, camera, width, width),
@@ -377,15 +580,17 @@ impl Surface {
             Some(Float32x3(mut positions)),
             Some(Float32x3(mut normals)),
             Some(Float32x2(mut uvs)),
-            Some(Indices::U16(mut indices)),
         ) = (
             mesh.remove_attribute(Mesh::ATTRIBUTE_POSITION),
             mesh.remove_attribute(Mesh::ATTRIBUTE_NORMAL),
             mesh.remove_attribute(Mesh::ATTRIBUTE_UV_0),
-            mesh.remove_indices(),
         )
         else {
             return Self::default();
+        };
+        let mut indices = match mesh.remove_indices() {
+            Some(Indices::U16(indices)) => indices,
+            _ => Vec::new(),
         };
         positions.clear();
         normals.clear();
@@ -403,7 +608,56 @@ impl Surface {
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, self.positions);
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals);
         mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, self.uvs);
-        mesh.insert_indices(Indices::U16(self.indices));
+        if !self.indices.is_empty() {
+            mesh.insert_indices(Indices::U16(self.indices));
+        }
+    }
+
+    fn quads(mesh: &mut Mesh, quads: impl Iterator<Item = ([Vec3; 4], Vec3, [LinearRgba; 2])>) {
+        // Unlike fixed-size recipe geometry a frame can cross the u16 limit.
+        let mut indices = match mesh.remove_indices() {
+            Some(Indices::U32(v)) => v,
+            _ => Vec::new(),
+        };
+        let mut colors = match mesh.remove_attribute(Mesh::ATTRIBUTE_COLOR) {
+            Some(VertexAttributeValues::Float32x4(v)) => v,
+            _ => Vec::new(),
+        };
+        indices.clear();
+        colors.clear();
+        let mut surface = Self::take(mesh);
+        for (corners, normal, [from, to]) in quads {
+            let k = surface.positions.len() as u32;
+            surface.positions.extend(corners.map(|p| p.to_array()));
+            surface.normals.extend([normal.to_array(); 4]);
+            surface.uvs.extend([[0., 1.], [1., 1.], [0., 0.], [1., 0.]]);
+            colors.extend([[from.red, from.green, from.blue, from.alpha]; 2]);
+            colors.extend([[to.red, to.green, to.blue, to.alpha]; 2]);
+            indices.extend([k, k + 1, k + 2, k + 2, k + 1, k + 3]);
+        }
+        surface.write(mesh);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+        mesh.insert_indices(Indices::U32(indices));
+    }
+
+    // Unlike a camera-facing ribbon, both edges stay in the actual swing
+    // plane. UV.x spans the blade, UV.y runs from the leading edge to the tail.
+    fn sector(&mut self, config: &Geometry, angle: f32) {
+        let outer = config.radius;
+        let inner = (outer - config.width).max(0.);
+        for i in 0..=config.segments {
+            let t = i as f32 / config.segments as f32;
+            let (s, c) = (angle * t).sin_cos();
+            let k = self.positions.len() as u16;
+            self.positions
+                .extend([[-s * inner, 0., -c * inner], [-s * outer, 0., -c * outer]]);
+            self.normals.extend([[0., 1., 0.]; 2]);
+            self.uvs.extend([[0., t], [1., t]]);
+            if i > 0 {
+                let (a, b) = if angle > 0. { (k - 1, k) } else { (k, k - 1) };
+                self.indices.extend([k - 2, a, b, b, a, k + 1]);
+            }
+        }
     }
 
     fn strip(&mut self, points: &[Vec3], camera: Option<Vec3>, start_width: f32, end_width: f32) {
@@ -435,7 +689,7 @@ impl Surface {
         end: Vec3,
         camera: Option<Vec3>,
         config: &Geometry,
-        frame: GeometryFrame,
+        frame: GeometryFrame<'_>,
     ) {
         let tick = (frame.age * config.flicker_hz).floor() as u64;
         let seed = frame.seed ^ tick.wrapping_mul(0xa076_1d64_78bd_642f);
@@ -486,17 +740,23 @@ impl Surface {
         }
     }
 
-    fn sparks(&mut self, config: &Geometry, frame: GeometryFrame, camera: Option<Vec3>) {
+    fn sparks(&mut self, config: &Geometry, frame: GeometryFrame<'_>, camera: Option<Vec3>) {
         let age = frame.age;
         let acceleration = -Vec3::Y * config.gravity;
         let width = config.width * (1.0 - frame.progress);
         for i in 0..config.count as u64 {
-            let y = random(frame.seed, 3 * i);
-            let radial = (1.0 - y * y).sqrt();
-            let (sin, cos) = (TAU * random(frame.seed, 3 * i + 1)).sin_cos();
+            let (origin, outward) = if config.points.is_empty() {
+                let y = random(frame.seed, 3 * i);
+                let radial = (1.0 - y * y).sqrt();
+                let (sin, cos) = (TAU * random(frame.seed, 3 * i + 1)).sin_cos();
+                (Vec3::ZERO, Vec3::new(radial * cos, y, radial * sin))
+            } else {
+                let point = config.points[i as usize % config.points.len()];
+                (point, point.normalize())
+            };
             let speed = config.speed * (0.5 + 0.5 * random(frame.seed, 3 * i + 2));
-            let velocity = Vec3::new(radial * cos, y, radial * sin) * speed;
-            let head = (velocity + acceleration * (0.5 * age)) * age;
+            let velocity = outward * speed;
+            let head = origin + (velocity + acceleration * (0.5 * age)) * age;
             let direction = (velocity + acceleration * age).normalize_or(Vec3::Y);
             self.strip(
                 &[head - direction * (3.0 * width), head],
@@ -513,8 +773,13 @@ mod tests {
     use super::*;
     use MagicFxStyle::*;
 
-    const FRAME: GeometryFrame = GeometryFrame {
+    const FRAME: GeometryFrame<'static> = GeometryFrame {
         root: GlobalTransform::IDENTITY,
+        trajectory: None,
+        lines: None,
+        sprites: None,
+        sweep: None,
+        inner_radius: None,
         target: None,
         camera: None,
         age: 0.0,
@@ -531,7 +796,12 @@ mod tests {
     }
 
     impl Layer {
-        fn update(&mut self, style: MagicFxStyle, config: &Geometry, frame: GeometryFrame) -> bool {
+        fn update(
+            &mut self,
+            style: MagicFxStyle,
+            config: &Geometry,
+            frame: GeometryFrame<'_>,
+        ) -> bool {
             self.pose = Transform::IDENTITY;
             self.state.update(
                 config,
@@ -642,6 +912,179 @@ mod tests {
     }
 
     #[test]
+    fn trajectory_clips_gravity_to_layer_age_and_rebuilds_after_snaps_and_seeks() {
+        let mut layer = Layer::default();
+        let config = Geometry {
+            trail_seconds: 1.0,
+            segments: 4,
+            ..default()
+        };
+        let motion = MagicFxTrajectory {
+            velocity: Vec3::new(4.0, -2.0, 0.0),
+            acceleration: -8.0 * Vec3::Y,
+        };
+        let frame = GeometryFrame {
+            trajectory: Some(&motion),
+            age: 5.0,
+            ..FRAME
+        };
+        // First observation, already in flight. The oldest point is one second back.
+        assert!(layer.update(Trail, &config, frame));
+        assert_eq!(layer.center(0), Vec3::new(-4.0, -2.0, 0.0));
+        assert!(layer.center(2).abs_diff_eq(-2.0 * Vec3::X, 1e-6));
+        assert_eq!(layer.center(4), Vec3::ZERO);
+        let vertices = layer.vertices().to_vec();
+
+        let snapped = GeometryFrame {
+            root: GlobalTransform::from_translation(Vec3::X * 1e8),
+            ..frame
+        };
+        assert!(layer.update(Trail, &config, snapped));
+        assert_eq!(layer.vertices(), vertices);
+        let rewind = GeometryFrame {
+            age: 0.25,
+            ..snapped
+        };
+        assert!(layer.update(Trail, &config, rewind));
+        assert_eq!(layer.center(0), Vec3::new(-1.0, 0.25, 0.0));
+        assert!(layer.update(Trail, &config, frame));
+        assert_eq!(layer.vertices(), vertices);
+    }
+
+    #[test]
+    fn trajectory_preserves_world_motion_and_camera_facing_through_layer_rotation() {
+        let mut layer = Layer::default();
+        let config = Geometry {
+            trail_seconds: 1.0,
+            segments: 2,
+            width: 0.5,
+            ..default()
+        };
+        let root = GlobalTransform::from(
+            Transform::from_xyz(3.0, 5.0, 7.0)
+                .with_rotation(Quat::from_rotation_y(0.7))
+                .with_scale(Vec3::splat(2.0)),
+        );
+        layer.pose = Transform::from_xyz(0.0, 1.0, 0.0).with_rotation(Quat::from_rotation_z(0.4));
+        let world = root.mul_transform(layer.pose);
+        let head = world.translation();
+        let motion = MagicFxTrajectory {
+            velocity: 3.0 * Vec3::X,
+            acceleration: Vec3::ZERO,
+        };
+        let frame = GeometryFrame {
+            root,
+            trajectory: Some(&motion),
+            camera: Some(head + 5.0 * Vec3::Y),
+            age: 1.0,
+            ..FRAME
+        };
+        assert!(layer.state.update(
+            &config,
+            Trail,
+            frame,
+            &mut layer.pose,
+            &mut layer.mesh,
+            &mut layer.meshes,
+        ));
+        for i in 0..=2 {
+            let center = world.transform_point(layer.center(i));
+            let expected = head - motion.velocity * (1.0 - i as f32 * 0.5);
+            assert!(center.abs_diff_eq(expected, 1e-5));
+            let edge = world.transform_point(layer.vertices()[2 * i + 1].into());
+            assert!((edge - center).abs_diff_eq(Vec3::Z * (0.25 * i as f32), 1e-5));
+        }
+    }
+
+    #[test]
+    fn trajectory_hides_degenerate_motion_and_never_bridges_recorded_history() {
+        let mut layer = Layer::default();
+        let config = Geometry::default();
+        assert!(!layer.update(Trail, &config, FRAME));
+        let motion = MagicFxTrajectory {
+            velocity: Vec3::X,
+            acceleration: Vec3::ZERO,
+        };
+        let frame = GeometryFrame {
+            trajectory: Some(&motion),
+            ..FRAME
+        };
+        assert!(!layer.update(Trail, &config, frame));
+        for velocity in [Vec3::ZERO, Vec3::NAN] {
+            let stopped = MagicFxTrajectory { velocity, ..motion };
+            let sample = GeometryFrame {
+                trajectory: Some(&stopped),
+                age: 0.1,
+                ..FRAME
+            };
+            assert!(!layer.update(Trail, &config, sample));
+        }
+        // At the apex, velocity alone is zero but earlier positions are distinct.
+        let apex = MagicFxTrajectory {
+            velocity: Vec3::ZERO,
+            acceleration: -Vec3::Y,
+        };
+        assert!(layer.update(
+            Trail,
+            &config,
+            GeometryFrame {
+                trajectory: Some(&apex),
+                age: 0.1,
+                ..FRAME
+            }
+        ));
+        assert!(!layer.update(
+            Trail,
+            &config,
+            GeometryFrame {
+                root: GlobalTransform::from_translation(Vec3::X),
+                age: 0.2,
+                ..FRAME
+            }
+        ));
+    }
+
+    #[test]
+    fn swept_trail_rebuilds_either_direction_from_the_current_blade() {
+        let mut layer = Layer::default();
+        let config = Geometry {
+            radius: 3.,
+            width: 1.,
+            segments: 16,
+            ..default()
+        };
+        for angle in [1.7, -0.6, 0.2] {
+            let frame = GeometryFrame {
+                sweep: Some(angle),
+                ..FRAME
+            };
+            assert!(layer.update(Trail, &config, frame));
+            let points = layer.vertices();
+            for (i, pair) in points.chunks_exact(2).enumerate() {
+                let ray = Quat::from_rotation_y(angle * i as f32 / 16.) * Vec3::NEG_Z;
+                assert!(Vec3::from(pair[0]).abs_diff_eq(ray * 2., 1e-5));
+                assert!(Vec3::from(pair[1]).abs_diff_eq(ray * 3., 1e-5));
+            }
+            assert!(
+                layer
+                    .center(16)
+                    .abs_diff_eq(Quat::from_rotation_y(angle) * Vec3::NEG_Z * 2.5, 1e-5)
+            );
+        }
+        for angle in [0., f32::NAN] {
+            assert!(!layer.update(
+                Trail,
+                &config,
+                GeometryFrame {
+                    sweep: Some(angle),
+                    ..FRAME
+                }
+            ));
+        }
+        assert!(!layer.update(Trail, &config, FRAME));
+    }
+
+    #[test]
     fn ribbon_accepts_a_hairpin_but_rejects_duplicate_controls() {
         let mut config: Geometry =
             ron::from_str("(points: [(0.0,0.0,0.0),(0.0,1.0,0.0),(0.0,0.0,0.0)])").unwrap();
@@ -698,6 +1141,40 @@ mod tests {
     }
 
     #[test]
+    fn arc_pulse_follows_the_curved_strip_after_retarget_and_rewind() {
+        let mut arc = Layer::default();
+        let mut pulse = Layer::default();
+        let config = Geometry {
+            segments: 8,
+            arc_height: -0.65,
+            ..default()
+        };
+        let traveling = Geometry {
+            pulse: true,
+            ..config.clone()
+        };
+        for (row, end) in [
+            (0, Vec3::X),
+            (4, Vec3::X * 3.),
+            (8, Vec3::Y * 2.),
+            (2, Vec3::Z),
+        ] {
+            let frame = GeometryFrame {
+                target: Some(end),
+                camera: Some(Vec3::new(-1., 4., 3.)),
+                progress: row as f32 / 8.,
+                ..FRAME
+            };
+            assert!(arc.update(Arc, &config, frame));
+            assert!(pulse.update(Arc, &traveling, frame));
+            let center = (pulse.center(0) + pulse.center(1)) * 0.5;
+            assert!(center.abs_diff_eq(arc.center(row), 1e-6));
+            assert!((pulse.center(0).distance(pulse.center(1)) - config.width).abs() < 1e-6);
+        }
+        assert!(!pulse.update(Arc, &traveling, FRAME));
+    }
+
+    #[test]
     fn orbit_and_gravity_are_sampled_from_local_time() {
         let mut layer = Layer::default();
         let config = Geometry {
@@ -723,6 +1200,183 @@ mod tests {
             frame
         ));
         assert!((layer.center(1) - falling).abs_diff_eq(Vec3::Y * 4.905, 1e-5));
+    }
+
+    #[test]
+    fn shell_sparks_start_on_the_surface_and_seek_back_to_it() {
+        let mut layer = Layer::default();
+        let mut config = Geometry {
+            points: vec![Vec3::X * 2., Vec3::NEG_Y],
+            count: 3,
+            gravity: 0.,
+            ..default()
+        };
+        assert!(layer.update(Emitter, &config, GeometryFrame { age: 0.3, ..FRAME }));
+        assert!(layer.center(1).x > 2.);
+        assert!(layer.center(3).y < -1.);
+        assert!(layer.update(Emitter, &config, FRAME));
+        assert!(layer.center(1).abs_diff_eq(Vec3::X * 2., 1e-6));
+        assert!(layer.center(3).abs_diff_eq(Vec3::NEG_Y, 1e-6));
+        assert!(layer.center(5).abs_diff_eq(Vec3::X * 2., 1e-6));
+        config.points[0] = Vec3::ZERO;
+        assert!(config.validate_for(Emitter).is_err());
+        assert!(config.validate_for(Ribbon).is_ok());
+    }
+
+    #[test]
+    fn disconnected_lines_preserve_gradient_and_drop_stale_segments() {
+        let mut layer = Layer::default();
+        let mut lines = MagicFxLines::default();
+        let config = Geometry::default();
+        let draw = |layer: &mut Layer, lines: &MagicFxLines| {
+            layer.update(
+                Lines,
+                &config,
+                GeometryFrame {
+                    lines: Some(lines),
+                    ..FRAME
+                },
+            )
+        };
+        lines.line(Vec3::ZERO, Vec3::ZERO, Color::WHITE);
+        assert!(!draw(&mut layer, &lines));
+        lines.line_gradient(Vec3::ZERO, Vec3::Y, Color::NONE, Color::WHITE);
+        lines.line(Vec3::X, Vec3::Z, Color::WHITE);
+        assert!(draw(&mut layer, &lines));
+        let mesh = layer.meshes.get(&layer.mesh.0).unwrap();
+        assert!(
+            mesh.indices()
+                .unwrap()
+                .iter()
+                .eq([0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7])
+        );
+        let Some(VertexAttributeValues::Float32x4(colors)) = mesh.attribute(Mesh::ATTRIBUTE_COLOR)
+        else {
+            panic!()
+        };
+        assert_eq!(colors[0][3], 0.);
+        assert_eq!(colors[2][3], 1.);
+        lines.clear();
+        assert!(!draw(&mut layer, &lines));
+        lines.line(Vec3::Y, Vec3::NEG_Z, Color::WHITE);
+        assert!(draw(&mut layer, &lines));
+        assert_eq!(layer.vertices().len(), 4);
+        assert!(layer.center(1).abs_diff_eq(Vec3::NEG_Z, 1e-6));
+    }
+
+    #[test]
+    fn sprite_batches_face_the_camera_and_drop_culled_points() {
+        let mut layer = Layer::default();
+        let mut sprites = MagicFxSprites::default();
+        let config = Geometry {
+            width: 2.,
+            ..default()
+        };
+        let draw = |layer: &mut Layer, points: &MagicFxSprites, camera| {
+            layer.update(
+                Sprites,
+                &config,
+                GeometryFrame {
+                    sprites: Some(points),
+                    camera: Some(camera),
+                    ..FRAME
+                },
+            )
+        };
+        sprites.sprite(Vec3::ZERO, Vec2::ZERO, Color::WHITE);
+        sprites.sprite(Vec3::NAN, Vec2::ONE, Color::WHITE);
+        assert!(!draw(&mut layer, &sprites, Vec3::X));
+        sprites.sprite(
+            Vec3::ZERO,
+            Vec2::new(0.5, 2.),
+            Color::linear_rgb(3., 1., 0.),
+        );
+        sprites.sprite(Vec3::Z, Vec2::ONE, Color::WHITE);
+        assert!(draw(&mut layer, &sprites, Vec3::X));
+        assert_eq!(layer.vertices()[0], [0., -2., 0.5]);
+        assert_eq!(layer.vertices()[3], [0., 2., -0.5]);
+        let handle = layer.mesh.0.id();
+        let mesh = layer.meshes.get(handle).unwrap();
+        let Some(VertexAttributeValues::Float32x4(colors)) = mesh.attribute(Mesh::ATTRIBUTE_COLOR)
+        else {
+            panic!()
+        };
+        assert_eq!(colors[3], [3., 1., 0., 1.]);
+        assert_eq!(colors[4], [1.; 4]);
+        sprites.clear();
+        assert!(!draw(&mut layer, &sprites, Vec3::Y));
+        sprites.sprite(Vec3::ZERO, Vec2::ONE, Color::WHITE);
+        assert!(draw(&mut layer, &sprites, Vec3::Y));
+        assert_eq!(layer.mesh.0.id(), handle);
+        assert_eq!(
+            layer.vertices(),
+            &[[-1., 0., 1.], [1., 0., 1.], [-1., 0., -1.], [1., 0., -1.]]
+        );
+        assert_eq!(
+            layer.meshes.get(handle).unwrap().indices().unwrap().len(),
+            6
+        );
+    }
+
+    #[test]
+    fn ground_disc_preserves_the_safe_center_when_a_marker_is_reused() {
+        let mut layer = Layer::default();
+        let config = Geometry {
+            radius: 4.,
+            inner_radius: 1.5,
+            segments: 48,
+            decal_offset: 0.065,
+            ..default()
+        };
+        assert!(layer.update(GroundDisc, &config, FRAME));
+        let ring = layer.mesh.0.id();
+        let pose = layer.pose;
+        assert!((pose.rotation * Vec3::Z).abs_diff_eq(Vec3::Y, 1e-5));
+        let mut min = f32::INFINITY;
+        let mut max = 0_f32;
+        for &vertex in layer.vertices() {
+            let p = pose.transform_point(vertex.into());
+            assert!((p.y - 0.065).abs() < 1e-5);
+            min = min.min(p.xz().length());
+            max = max.max(p.xz().length());
+        }
+        assert!((min - 1.5).abs() < 1e-5 && (max - 4.).abs() < 1e-5);
+        assert!(layer.update(GroundDisc, &config, GeometryFrame { age: 0.9, ..FRAME }));
+        assert_eq!(layer.mesh.0.id(), ring);
+        let draw = |layer: &mut Layer, hole| {
+            layer.update(
+                GroundDisc,
+                &config,
+                GeometryFrame {
+                    inner_radius: Some(hole),
+                    ..FRAME
+                },
+            )
+        };
+        assert!(draw(&mut layer, 0.));
+        let disc = layer.meshes.get(&layer.mesh.0).unwrap();
+        assert_eq!(disc.indices().unwrap().len(), (48 - 2) * 3);
+        assert!(!draw(&mut layer, 4.));
+        assert!(!draw(&mut layer, f32::NAN));
+        assert!(draw(&mut layer, 2.));
+        assert!(
+            layer
+                .vertices()
+                .iter()
+                .all(|p| Vec3::from(*p).length() >= 0.5 - 1e-5)
+        );
+        for bad in [
+            Geometry {
+                segments: 2,
+                ..default()
+            },
+            Geometry {
+                inner_radius: 1.,
+                ..default()
+            },
+        ] {
+            assert!(bad.validate_for(GroundDisc).is_err());
+        }
     }
 
     #[test]

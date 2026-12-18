@@ -55,6 +55,53 @@ pub struct Variation {
     pub delay: f32,
 }
 
+/// Revolve a mesh's keyed local translation around Y, from +X toward +Z.
+/// Copies share tracks but have independent seeded variation. Integer turns
+/// and integer spin ratios make a closed loop when the end keys match.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Revolve {
+    #[serde(default = "one")]
+    pub count: u16,
+    /// Initial azimuth and separation between copies, in radians.
+    #[serde(default)]
+    pub phase: f32,
+    #[serde(default)]
+    pub step: f32,
+    /// Revolutions over this layer's lifetime, plus up to this many whole
+    /// turns either way per copy (keeps repeating groups seamless).
+    pub turns: f32,
+    #[serde(default)]
+    pub turn_spread: u16,
+    /// Fractional variation of keyed height and vertical bob amplitude.
+    #[serde(default)]
+    pub height_spread: f32,
+    #[serde(default)]
+    pub bob: f32,
+    /// YXZ rotation per radian of travel, and rocking amplitude in radians.
+    #[serde(default)]
+    pub spin: Vec3,
+    #[serde(default)]
+    pub wobble: Vec3,
+}
+
+/// Analytic motion relative to a mesh's keyed origin, in seconds and local units.
+/// Revolve copies launch along their initial azimuth; acceleration stays in
+/// root space. A floor clips descending pieces without accumulating state.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ballistic {
+    pub velocity: Vec3,
+    /// Independent symmetric ranges around the initial velocity, per cast and copy.
+    #[serde(default)]
+    pub spread: Vec3,
+    pub acceleration: Vec3,
+    pub floor: Option<f32>,
+    /// Aim local +Y along the flight, preserving authored rotation as an offset.
+    #[serde(default)]
+    pub align: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MagicFxInstanceManifest {
@@ -83,6 +130,8 @@ pub struct MagicFxInstanceManifest {
     pub surface: Option<FxSurface>,
     #[serde(default)]
     pub variation: Variation,
+    pub revolve: Option<Revolve>,
+    pub ballistic: Option<Ballistic>,
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize, Debug, Component, Eq, PartialEq, Hash)]
@@ -99,6 +148,9 @@ pub enum MagicFxStyle {
     Orbit,
     Emitter,
     GroundDecal,
+    GroundDisc,
+    Lines,
+    Sprites,
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +168,10 @@ pub struct MagicFxInstance {
     pub layer: Arc<MagicFxInstanceManifest>,
     /// Absolute start in the root timeline before per-cast randomization.
     pub start: f32,
+    // Evaluate per-copy constants once, not on every frame of every cast.
+    pub(crate) phase: f32,
+    pub(crate) travel: f32,
+    pub(crate) height_scale: f32,
 }
 
 impl MagicFxInstanceManifest {
@@ -152,7 +208,35 @@ impl MagicFxInstanceManifest {
         {
             return Err("invalid variation (scale must be in 0..=1 and delay nonnegative)".into());
         }
-        self.tracks.validate(end - start)?;
+        if let Some(r) = self.revolve
+            && (r.count == 0
+                || !r.phase.is_finite()
+                || !r.step.is_finite()
+                || !r.turns.is_finite()
+                || !r.bob.is_finite()
+                || !(0.0..=1.).contains(&r.height_spread)
+                || !r.spin.is_finite()
+                || !r.wobble.is_finite())
+        {
+            return Err("invalid revolve (positive count, finite motion and height_spread in 0..=1 required)".into());
+        }
+        if let Some(b) = self.ballistic {
+            if self.fx_style != MagicFxStyle::Standard {
+                return Err("ballistic motion requires a Standard mesh layer".into());
+            }
+            if !b.velocity.is_finite()
+                || !b.spread.is_finite()
+                || b.spread.min_element() < 0.
+                || !b.acceleration.is_finite()
+                || b.floor.is_some_and(|f| !f.is_finite())
+            {
+                return Err(
+                    "invalid ballistic motion (finite values and nonnegative spread required)"
+                        .into(),
+                );
+            }
+        }
+        self.tracks.validate_window(start, end)?;
         self.geometry.validate_for(self.fx_style)?;
         if let Some(surface) = &self.surface {
             surface.validate()?;
@@ -222,10 +306,11 @@ impl<'a> Compiler<'a> {
     }
 
     fn expand(&mut self, recipe: &'a MagicFxVariantManifest, base: f32) -> Result<f32, String> {
-        self.charge(recipe.magic_fx_instances.len())?;
         let mut length = 0_f32;
         for (i, layer) in recipe.magic_fx_instances.iter().enumerate() {
             layer.validate().map_err(|e| format!("layer {i}: {e}"))?;
+            let count = layer.revolve.map_or(1, |r| r.count);
+            self.charge(usize::from(count))?;
             let mesh_handle = if layer.mesh_name.is_empty() && !needs_mesh(layer.fx_style) {
                 Handle::default()
             } else {
@@ -245,12 +330,35 @@ impl<'a> Compiler<'a> {
                 })?
                 .clone();
             length = length.max(layer.end_time_offset + layer.variation.delay);
-            self.layers.push(MagicFxInstance {
+            let mut instance = MagicFxInstance {
                 mesh_handle,
                 shader_material_handle,
                 start: base + layer.start_time_offset,
                 layer: Arc::new(layer.clone()),
-            });
+                phase: 0.,
+                travel: 0.,
+                height_scale: 1.,
+            };
+            if let Some(motion) = &layer.revolve {
+                self.layers.reserve(usize::from(count));
+                for copy in 0..count {
+                    instance.phase = motion.phase + f32::from(copy) * motion.step;
+                    // Correlating speed or height with azimuth compresses the group
+                    // into a single arc as it turns. Keep both channels independent.
+                    let seed = self.layers.len() as u64;
+                    let spread = |i| 2. * crate::magic_fx::random(seed, i) - 1.;
+                    let turns = motion.turns + (spread(0) * f32::from(motion.turn_spread)).round();
+                    instance.travel = std::f32::consts::TAU * turns;
+                    instance.height_scale = 1. + motion.height_spread * spread(1);
+                    if !instance.travel.is_finite() || !instance.phase.is_finite() {
+                        return Err(format!("layer {i}: revolving motion overflow"));
+                    }
+                    if copy + 1 < count {
+                        self.layers.push(instance.clone());
+                    }
+                }
+            }
+            self.layers.push(instance);
         }
         for (i, event) in recipe.events.iter().enumerate() {
             if event.count == 0

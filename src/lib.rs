@@ -20,15 +20,15 @@ pub mod prelude {
     pub use crate::{
         MagicFxPlugin,
         euler_transform::EulerTransform,
-        geometry::Geometry,
+        geometry::{Geometry, MagicFxLines, MagicFxSprites, MagicFxTrajectory},
         magic_fx::{
             MagicFx, MagicFxBillboardTarget, MagicFxInstanceChildAdded, MagicFxMarker,
-            MagicFxNoAutoTransform, MagicFxSet,
+            MagicFxNoAutoTransform, MagicFxSample, MagicFxSet, instance_material, playback_plugin,
         },
         magic_fx_beam::MagicFxBeamComponent,
         magic_fx_variant::{
-            FxEvent, MagicFxInstanceManifest, MagicFxStyle, MagicFxVariant, MagicFxVariantManifest,
-            Variation,
+            Ballistic, FxEvent, MagicFxInstanceManifest, MagicFxStyle, MagicFxVariant,
+            MagicFxVariantManifest, Revolve, Variation,
         },
         magicfx_material::{
             FxBlend, FxSurface, MagicFxMaterial, MagicFxMaterialBase, MagicFxMaterialUniforms,
@@ -54,7 +54,7 @@ impl Plugin for MagicFxPlugin {
         .add_plugins(MaterialPlugin::<MagicFxMaterial>::default())
         .register_generic_material::<MagicFxMaterial>()
         .register_generic_material_shorthand::<MagicFxMaterial>("MagicFxMaterial")
-        .add_plugins(magic_fx::magic_fx_comp_plugin);
+        .add_plugins(magic_fx::playback_plugin);
     }
 }
 

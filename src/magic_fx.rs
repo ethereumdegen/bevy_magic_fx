@@ -1,13 +1,13 @@
 //! Runtime controls, timeline messages and layer sampling.
 #[cfg(test)]
 mod tests;
-use std::{sync::Arc, time::Duration};
+use std::{any::TypeId, sync::Arc, time::Duration};
 
-use bevy::{light::NotShadowCaster, prelude::*};
+use bevy::{light::NotShadowCaster, platform::collections::HashSet, prelude::*};
 use bevy_materialize::{generic_material::GenericMaterial3d, prelude::GenericMaterial};
 
 use crate::{
-    geometry::{GeometryFrame, GeometryState},
+    geometry::{GeometryFrame, GeometryState, MagicFxLines, MagicFxSprites, MagicFxTrajectory},
     magic_fx_beam::MagicFxBeamComponent,
     magic_fx_variant::{MagicFxInstance, MagicFxStyle, MagicFxVariant, Variation},
     magicfx_material::{MagicFxMaterial, MagicFxMaterialUniforms},
@@ -29,6 +29,8 @@ pub struct MagicFx {
     color: LinearRgba,
     intensity: f32,
     radius: f32,
+    sweep: Option<f32>,
+    inner_radius: Option<f32>,
     seed: u64,
     source: Option<Entity>,
     target: Option<Entity>,
@@ -48,6 +50,8 @@ impl MagicFx {
             color: LinearRgba::WHITE,
             intensity: 1.,
             radius: 1.,
+            sweep: None,
+            inner_radius: None,
             seed: 0,
             source: None,
             target: None,
@@ -55,7 +59,7 @@ impl MagicFx {
         }
     }
     pub fn with_color(mut self, color: Color) -> Self {
-        self.color = color.to_linear();
+        self.set_color(color);
         self
     }
     pub fn with_intensity(mut self, intensity: f32) -> Self {
@@ -91,6 +95,22 @@ impl MagicFx {
     pub fn at(mut self, age: Duration) -> Self {
         self.seek(age);
         self
+    }
+    /// Replace the root tint without restarting the effect.
+    pub fn set_color(&mut self, color: Color) {
+        self.color = color.to_linear();
+    }
+    /// Sample Trail layers as a sector from local -Z around +Y, measured in
+    /// signed radians back from the blade. `None` restores linear motion.
+    /// A sweep takes precedence over trajectory and recorded position history.
+    pub fn set_sweep(&mut self, radians: Option<f32>) {
+        self.sweep = radians;
+    }
+    /// Override the local hole radius of GroundDisc layers, for example on
+    /// a reused warning marker. Zero fills the disc; None uses the recipe.
+    /// Non-finite, negative or oversized holes hide the affected layer.
+    pub fn set_inner_radius(&mut self, radius: Option<f32>) {
+        self.inner_radius = radius;
     }
     pub fn set_speed(&mut self, speed: f32) {
         assert!(speed.is_finite() && speed >= 0.);
@@ -200,9 +220,30 @@ struct Layer {
     index: usize,
     seed: u64,
     variation: Variation,
+    launch: Vec3,
 }
 
-pub(crate) fn magic_fx_comp_plugin(app: &mut App) {
+impl Layer {
+    fn new(index: usize, seed: u64, instance: &MagicFxInstance) -> Self {
+        let launch = instance.layer.ballistic.map_or(Vec3::ZERO, |motion| {
+            let signed = |i| 2. * random(seed, i) - 1.;
+            let velocity =
+                motion.velocity + motion.spread * Vec3::new(signed(8), signed(9), signed(10));
+            Quat::from_rotation_y(-instance.phase) * velocity
+        });
+        Self {
+            index,
+            seed,
+            variation: vary(seed, instance.layer.variation),
+            launch,
+        }
+    }
+}
+
+/// Playback without renderer or loader registration, e.g. for headless tests.
+/// Supply `Time` and `Assets` for `Mesh`, `GenericMaterial` and `MagicFxMaterial`.
+/// Already installed by [`crate::MagicFxPlugin`].
+pub fn playback_plugin(app: &mut App) {
     app.add_message::<MagicFxInstanceChildAdded>()
         .add_message::<MagicFxMarker>()
         .add_systems(
@@ -253,11 +294,7 @@ fn spawn_layers(
                 Visibility::Hidden,
                 NotShadowCaster,
                 style,
-                Layer {
-                    index,
-                    seed,
-                    variation: vary(seed, instance.layer.variation),
-                },
+                Layer::new(index, seed, instance),
                 PendingMaterial,
             ));
             if !matches!(
@@ -283,6 +320,76 @@ fn spawn_layers(
 #[derive(Component)]
 struct PendingMaterial;
 
+/// Current layer-local sample on a custom material child. Read after `MagicFxSet`
+/// alongside `MeshMaterial3d<M>` and `ChildOf` for per-cast shader inputs.
+/// Inactive layers retain the last sample and have `Visibility::Hidden`.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+pub struct MagicFxSample {
+    pub age: f32,
+    pub progress: f32,
+    pub tint: LinearRgba,
+}
+
+#[derive(Resource, Default)]
+struct InstancedMaterials(HashSet<TypeId>);
+
+/// Opt a custom Bevy material into private per-layer copies and timeline sampling.
+/// Add `instance_material::<M>` as a plugin alongside `MaterialPlugin::<M>`.
+/// Other generic materials continue to share their prototypes.
+pub fn instance_material<M: Material + Clone>(app: &mut App) {
+    assert_ne!(
+        TypeId::of::<M>(),
+        TypeId::of::<MagicFxMaterial>(),
+        "MagicFxMaterial is already instanced"
+    );
+    app.init_resource::<InstancedMaterials>();
+    if app
+        .world_mut()
+        .resource_mut::<InstancedMaterials>()
+        .0
+        .insert(TypeId::of::<M>())
+    {
+        app.add_systems(
+            Update,
+            bind_instances::<M>
+                .after(spawn_layers)
+                .before(bind_materials)
+                .in_set(MagicFxSet),
+        );
+    }
+}
+
+fn bind_instances<M: Material + Clone>(
+    mut commands: Commands,
+    pending: Query<(Entity, &Layer, &ChildOf), With<PendingMaterial>>,
+    roots: Query<&MagicFx>,
+    generic: Res<Assets<GenericMaterial>>,
+    mut materials: ResMut<Assets<M>>,
+) {
+    for (entity, layer, parent) in &pending {
+        let Ok(fx) = roots.get(parent.parent()) else {
+            continue;
+        };
+        let handle = &fx.variant.magic_fx_instances[layer.index].shader_material_handle;
+        let Some(source) = generic.get(handle) else {
+            continue;
+        };
+        let Ok(id) = source.handle.id().try_typed::<M>() else {
+            continue;
+        };
+        let Some(material) = materials.get(id).cloned() else {
+            continue;
+        };
+        commands
+            .entity(entity)
+            .insert((
+                MeshMaterial3d(materials.add(material)),
+                MagicFxSample::default(),
+            ))
+            .remove::<PendingMaterial>();
+    }
+}
+
 /// Resolve handles only when ready. Never animate a shared prototype, including when
 /// the material finishes loading several frames after the effect spawned.
 fn bind_materials(
@@ -290,6 +397,7 @@ fn bind_materials(
     pending: Query<(Entity, &Layer, &ChildOf), With<PendingMaterial>>,
     roots: Query<&MagicFx>,
     generic: Res<Assets<GenericMaterial>>,
+    instanced: Option<Res<InstancedMaterials>>,
     mut materials: ResMut<Assets<MagicFxMaterial>>,
 ) {
     for (entity, layer, parent) in &pending {
@@ -317,8 +425,14 @@ fn bind_materials(
                 Baseline(material.extension.custom_uniforms),
                 MeshMaterial3d(materials.add(material)),
             ));
+        } else if instanced
+            .as_ref()
+            .is_some_and(|types| types.0.contains(&source.handle.id().type_id()))
+        {
+            // A registered prototype may not be loaded yet. Never briefly render
+            // the shared material or lose the retry on the next frame.
+            continue;
         } else {
-            // Non-MagicFX materials still support motion, attachments and geometry.
             child.insert(GenericMaterial3d(handle.clone()));
         }
         child.remove::<PendingMaterial>();
@@ -351,10 +465,11 @@ fn frame_index(dim: Vec2, progress: f32) -> u32 {
 fn sample_layer(
     fx: &MagicFx,
     instance: &MagicFxInstance,
-    variation: &Variation,
+    state: &Layer,
     mut uniforms: MagicFxMaterialUniforms,
 ) -> Option<(Transform, MagicFxMaterialUniforms, f32, f32)> {
     let layer = &instance.layer;
+    let variation = &state.variation;
     let age = fx.elapsed as f32 - (instance.start + variation.delay);
     let length = layer.end_time_offset - layer.start_time_offset;
     if age < 0. || age > length {
@@ -372,9 +487,37 @@ fn sample_layer(
         uniforms.tint_color =
             lerp_colors(&start, &end, progress, layer.color_easing_function).to_linear();
     }
-    layer.tracks.sample(age, &mut pose, &mut uniforms);
-    pose.translation = (pose.translation + variation.translation) * fx.radius;
+    // Hold the final keys even when subtracting a delayed start rounded
+    // the local duration just below the last authored key.
+    let sample_time = if age == length { f32::INFINITY } else { age };
+    layer.tracks.sample(sample_time, &mut pose, &mut uniforms);
+    pose.translation += variation.translation;
     pose.rotation += variation.rotation;
+    if let Some(motion) = &layer.revolve {
+        let angle = instance.phase + progress * instance.travel;
+        let (sin, cos) = angle.sin_cos();
+        let p = pose.translation;
+        pose.translation = Vec3::new(
+            p.x * cos - p.z * sin,
+            p.y * instance.height_scale + motion.bob * (2. * angle + instance.phase).cos(),
+            p.x * sin + p.z * cos,
+        );
+        pose.rotation += motion.spin * angle + motion.wobble * cos;
+    }
+    let mut pose = pose.to_transform();
+    if let Some(motion) = &layer.ballistic {
+        let delta = motion.acceleration * age;
+        pose.translation += (state.launch + 0.5 * delta) * age;
+        let velocity = state.launch + delta;
+        if velocity.y <= 0. && motion.floor.is_some_and(|floor| pose.translation.y < floor) {
+            return None;
+        }
+        if motion.align {
+            pose.rotation =
+                Quat::from_rotation_arc(Vec3::Y, velocity.normalize_or(Vec3::Y)) * pose.rotation;
+        }
+    }
+    pose.translation *= fx.radius;
     pose.scale *= variation.scale * fx.radius;
     let tint = &mut uniforms.tint_color;
     tint.red *= fx.color.red * fx.intensity;
@@ -384,7 +527,7 @@ fn sample_layer(
     uniforms.local_time = age;
     uniforms.current_animation_frame_index =
         frame_index(uniforms.animation_frame_dimension, progress);
-    Some((pose.to_transform(), uniforms, age, progress))
+    Some((pose, uniforms, age, progress))
 }
 
 #[derive(Component)]
@@ -397,6 +540,9 @@ fn sample_layers(
             &Transform,
             Option<&ChildOf>,
             Option<&MagicFxBeamComponent>,
+            Option<&MagicFxTrajectory>,
+            Option<&MagicFxLines>,
+            Option<&MagicFxSprites>,
         ),
         Without<Layer>,
     >,
@@ -411,6 +557,7 @@ fn sample_layers(
             &mut Mesh3d,
             Option<&MeshMaterial3d<MagicFxMaterial>>,
             Option<&Baseline>,
+            Option<&mut MagicFxSample>,
             Option<&mut GeometryState>,
             Has<MagicFxNoAutoTransform>,
         ),
@@ -428,11 +575,14 @@ fn sample_layers(
         mut mesh,
         material,
         baseline,
+        sample,
         state,
         manual,
     ) in &mut layers
     {
-        let Ok((fx, root_pose, owner, beam)) = roots.get(parent.parent()) else {
+        let Ok((fx, root_pose, owner, beam, trajectory, lines, sprites)) =
+            roots.get(parent.parent())
+        else {
             continue;
         };
         let instance = &fx.variant.magic_fx_instances[layer.index];
@@ -444,8 +594,7 @@ fn sample_layers(
             state.clear_history();
         }
         let initial = baseline.map_or_else(MagicFxMaterialUniforms::default, |base| base.0);
-        let Some((mut pose, uniforms, age, progress)) =
-            sample_layer(fx, instance, &layer.variation, initial)
+        let Some((mut pose, uniforms, age, progress)) = sample_layer(fx, instance, layer, initial)
         else {
             visibility.set_if_neq(Visibility::Hidden);
             continue;
@@ -462,6 +611,11 @@ fn sample_layers(
                 if let Some(mut state) = state {
                     let frame = GeometryFrame {
                         root,
+                        trajectory,
+                        sweep: fx.sweep,
+                        inner_radius: fx.inner_radius,
+                        lines,
+                        sprites,
                         target: fx
                             .target
                             .and_then(|id| globals.get(id).ok())
@@ -502,6 +656,13 @@ fn sample_layers(
         } else {
             Visibility::Hidden
         });
+        if visible && let Some(mut sample) = sample {
+            sample.set_if_neq(MagicFxSample {
+                age,
+                progress,
+                tint: uniforms.tint_color,
+            });
+        }
         if visible
             && let Some(handle) = material
             && let Some(current) = materials.get(handle)

@@ -67,19 +67,19 @@ impl Tracks {
                 "layer duration must be finite and nonnegative, got {duration}"
             ));
         }
+        self.validate_window(0., duration)
+    }
+
+    pub(crate) fn validate_window(&self, start: f32, end: f32) -> Result<(), String> {
+        let window = (start, end);
         if !self.scale.is_empty() && !self.scale_xyz.is_empty() {
             return Err("tracks.scale and tracks.scale_xyz are mutually exclusive".into());
         }
-        validate_keys("translation", &self.translation, duration, Vec3::is_finite)?;
-        validate_keys("rotation", &self.rotation, duration, Vec3::is_finite)?;
-        validate_keys("scale_xyz", &self.scale_xyz, duration, Vec3::is_finite)?;
-        validate_keys(
-            "scroll_speed",
-            &self.scroll_speed,
-            duration,
-            Vec2::is_finite,
-        )?;
-        validate_keys("color", &self.color, duration, |value| {
+        validate_keys("translation", &self.translation, window, Vec3::is_finite)?;
+        validate_keys("rotation", &self.rotation, window, Vec3::is_finite)?;
+        validate_keys("scale_xyz", &self.scale_xyz, window, Vec3::is_finite)?;
+        validate_keys("scroll_speed", &self.scroll_speed, window, Vec2::is_finite)?;
+        validate_keys("color", &self.color, window, |value| {
             let c = value.to_linear();
             c.red.is_finite()
                 && c.green.is_finite()
@@ -87,7 +87,7 @@ impl Tracks {
                 && (0.0..=1.0).contains(&c.alpha)
         })?;
         for (name, keys) in [("opacity", &self.opacity), ("dissolve", &self.dissolve)] {
-            validate_keys(name, keys, duration, |value| (0.0..=1.0).contains(&value))?;
+            validate_keys(name, keys, window, |value| (0.0..=1.0).contains(&value))?;
         }
         for (name, keys) in [
             ("scale", &self.scale),
@@ -98,7 +98,7 @@ impl Tracks {
             ("noise_strength", &self.noise_strength),
             ("fresnel_power", &self.fresnel_power),
         ] {
-            validate_keys(name, keys, duration, f32::is_finite)?;
+            validate_keys(name, keys, window, f32::is_finite)?;
         }
         Ok(())
     }
@@ -154,11 +154,16 @@ impl Tracks {
 fn validate_keys<T: Copy + std::fmt::Debug>(
     name: &str,
     keys: &[Keyframe<T>],
-    duration: f32,
+    (start, end): (f32, f32),
     valid: impl Fn(T) -> bool,
 ) -> Result<(), String> {
+    let duration = end - start;
     for (i, key) in keys.iter().enumerate() {
-        if !(0.0..=duration).contains(&key.time) {
+        // Decimal endpoints can round down on subtraction. Also accept a
+        // local key that lands exactly on the authored absolute end in f32.
+        if !(0.0..=duration).contains(&key.time)
+            && !(key.time > duration && start + key.time == end)
+        {
             return Err(format!(
                 "tracks.{name}[{i}].time must be in 0..={duration} seconds, got {}",
                 key.time
@@ -266,6 +271,18 @@ mod tests {
         tracks.sample(0.5, &mut EulerTransform::default(), &mut uniforms);
         assert_eq!(uniforms.tint_color.red, 2.0);
         assert_eq!(uniforms.tint_color.alpha, 0.25);
+    }
+
+    #[test]
+    fn delayed_layer_accepts_rounded_endpoint_but_not_a_later_key() {
+        let mut layer: crate::magic_fx_variant::MagicFxInstanceManifest = ron::from_str(
+            r#"(shader_variant_name: "spark", start_time_offset: 0.185, end_time_offset: 1.185,
+                tracks: (opacity: [(time: 0., value: 1.), (time: 1., value: 0.)]))"#,
+        )
+        .unwrap();
+        layer.validate().unwrap();
+        layer.tracks.opacity[1].time = 1_f32.next_up();
+        assert!(layer.validate().unwrap_err().contains("opacity[1].time"));
     }
 
     #[test]
