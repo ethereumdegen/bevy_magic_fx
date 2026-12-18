@@ -1,152 +1,98 @@
-## Bevy Magic Fx 
+# Bevy Magic FX
 
-Define mesh-based VFX in RON files and load them into bevy 
+Author mesh effects in RON and play them in Bevy. Version **0.20.0** targets **Bevy 0.20.1** and **bevy_materialize 0.12**. The library has no editor or GUI dependency of its own.
 
-![2024-03-13 18-33-39](https://github.com/ethereumdegen/bevy_magic_fx/assets/6249263/b91d55d1-dcc7-4078-9b6b-425ef7c2187a)
-
-![beam_fx](https://github.com/user-attachments/assets/a6f15933-d6ea-4f75-a630-0c7833a83ba5)
-
-
-![magic_fx_sample_1](https://github.com/ethereumdegen/bevy_magic_fx/assets/6249263/692dca74-c915-4578-b23b-041d4c83810b)
-
-![more_vfx](https://github.com/ethereumdegen/bevy_magic_fx/assets/6249263/ba2b1827-e7e2-44ab-ae91-31e937ec375d)
-
-### Quickstart 
-
-```
-cargo run --example preview 
+```sh
+cargo run --example basic
+cargo run --example basic -- --simple-camera
 ```
 
-(if it fails to load, try to delete or move all of the magic_fx_variants assets to another folder except light_sparkles.magicfx.ron. Or fix them by importing your own textures. ) 
+The [example](examples/basic.rs) renders [a storm](assets/storm.magicfx.ron) with a moving endpoint, a procedural bolt, an arc, a traveling pulse and repeated [spark bursts](assets/sparks.magicfx.ron). It uses built-in geometry; no separate art download is required.
 
+## Integration
 
-
-### How to install 
-
-
-1. Add this plugin to your bevy application
-   
-```
-app .add_plugins( MagicFxPlugin )
+```toml
+[dependencies]
+bevy = "0.20.1"
+bevy_magic_fx = "0.20"
+bevy_materialize = "0.12"
 ```
 
-2. Load and register your shader variants from files 
+```rust
+use bevy::prelude::*;
+use bevy_magic_fx::prelude::*;
+use bevy_materialize::{MaterializePlugin, prelude::TomlMaterialDeserializer};
 
-
-``` 
- 		let shadvar_name = & shader_variant_manifest.name;
-
-                    let shader_material_handle = animated_materials.add( build_animated_material(
-                        shader_variant_manifest, // the ron file parsed 
-                        &texture_handles_map
-                        ).unwrap()
-                    ); 
-                    
-                    asset_loading_resource.animated_material_map.insert( 
-                        shadvar_name .clone(), 
-                        shader_material_handle );
-   
+App::new().add_plugins((
+    DefaultPlugins,
+    MaterializePlugin::new(TomlMaterialDeserializer),
+    MagicFxPlugin,
+));
 ```
 
-3.  Load and register your magic fx variants from files
+1. Register your meshes and material prototypes by name in `bevy::platform::collections::HashMap` maps of `String` to `Handle<Mesh>` and `Handle<GenericMaterial>`. Wrap a `Handle<MagicFxMaterial>` in `GenericMaterial::new` for shader animation. Other Materialize materials can follow motion but do not implement the Magic FX uniforms.
+2. Load `*.magicfx.ron` as `MagicFxVariantManifest` through the asset server or deserialize it yourself. Call `MagicFxVariant::from_manifest(&manifest, &meshes, &materials)` once, or `MagicFxVariant::compose(&manifest, &recipes, &meshes, &materials)` for named sub-effects. Recipes are supplied by the caller, not fetched implicitly. Resolution returns contextual errors, including layer and key indices, before playback.
+3. Cache the compiled variant. Cloning it shares immutable layer data. Each cast gets its own clock and animated material state. Add `MagicFxBillboardTarget {}` to one camera for facing behavior.
 
+```rust
+use bevy::prelude::*;
+use bevy_magic_fx::prelude::*;
+
+fn cast(commands: &mut Commands, spell: &MagicFxVariant, hand: Entity, target: Entity) {
+    commands.spawn(MagicFx::new(spell.clone())
+        .from_entity(hand).to_entity(target)
+        .with_seed(42).with_speed(1.2).with_radius(1.5)
+        .with_color(Color::srgb(0.5, 0.8, 1.0)).with_intensity(2.0));
+}
 ```
 
- let magic_fx_variant_manifest: &MagicFxVariantManifest = fx_variant_assets
-                        .get(&asset_handles_resource.magic_fx_variant_manifest_handle)
-                        .unwrap();
+`from_entity` parents the cast to a bone, socket or other transform; a supplied `Transform` is its local offset. For a fixed world endpoint add `MagicFxBeamComponent { end_point: Some(point) }` instead of `to_entity`. A disappearing endpoint ends the cast. Schedule control systems before `MagicFxSet` in `Update`.
 
-                     let mesh_handles_map = &asset_loading_resource.mesh_handles_map;
+## Authoring
 
-                    let animated_materials_map = &asset_loading_resource.animated_material_map;
-  
-                    let magic_fx = MagicFxVariant::from_manifest(
-                        magic_fx_variant_manifest, // the ron file parsed 
-                      
-                        &mesh_handles_map,
-                      
-                        &animated_materials_map,
-                     
-                        
-                    ).unwrap();
-
-			//save the variant for later spawning ..
- 		asset_loading_resource.loaded_magic_fx_variants.insert( 
-                        magic_fx.name.clone(), 
-                        magic_fx );
-      
-
-```
-
-4.   Spawn your magic fx variants whenever you want 
-
-
-```
-             let _magic_fx_root = commands
-                        .spawn(SpatialBundle::default())
-                        .insert(MagicFxVariantComponent {
-                            magic_fx,  //this is what you saved in a resource in step 3
-                            start_time: time.elapsed(),
-                        })
-                        .id();
-```
-
-
-
-
-
-### Example VFX Definition File (RON)
-```
-
+```ron
 (
-    
-    name: "magic",    
-       
-    magic_fx_instances: [( 
-
-     shader_variant_name: "shader_variants/purple.shadvar.ron",
-	  mesh_name:  "meshes/projectile.obj", 
-		  start_time_offset: 0.0,
-		  end_time_offset: 3.0,
-		  start_transform: (translation: (3.0,2.0,0.0), rotation:(0.0,0.0,0.0),scale:(1.0,1.0,1.0)),
-		  end_transform: (translation: (4.0,0.0,0.0), rotation:(2.0,0.0,0.0),scale:(1.0,1.0,1.0)),
-
-    )] ,  
-
-    max_time: 5.0
-
-
+    max_time: Some(1.0),
+    magic_fx_instances: [(
+        shader_variant_name: "glow", mesh_name: "sphere", end_time_offset: 1.0,
+        tracks: (
+            scale: [(time: 0., value: 0.1), (time: 0.15, value: 1.5, ease: CubicOut),
+                    (time: 0.4, value: 1.), (time: 1., value: 2.5)],
+            opacity: [(time: 0., value: 1.), (time: 1., value: 0.)],
+        ),
+        surface: Some((blend: Some(Additive), noise_strength: 0.6, displacement: 0.08)),
+    )],
+    events: [(time: 0.15, name: "impact")],
 )
-
-```
-### Example Shader Variant Definition File (RON)
-```
-(
-    
-    name: "purple",
-    texture: "textures/fire_01.png",
-    animation_speed: (0.5,0.1), // Assuming animation_speed is a string for some reason; otherwise, consider using a float or int
-    distortion_speed: (0.02,0.01),
-    scroll_repeats: ( 3.0,3.0),
-    distortion_amount: 0.02 , 
-
-    color: Rgba(
-        red: 5,
-        green: 5,
-        blue: 255,
-        alpha: 255 // Assuming your Color struct has rgba fields; adjust according to your actual Color struct
-    ),
-     emissive:  (
-        5.0,20.0,5.0
-    )
-      
-)
-
-
 ```
 
+- Times are seconds. `max_time` must cover the last layer, including any random delay and nested bursts. `None` infers the duration. `repeating: true` or `.looping()` repeats the whole timeline, respecting each layer's visibility window.
+- `start_transform` and `end_transform` default to identity. Rotation is unwrapped yaw, pitch, roll in radians (YXZ). Tracks override individual channels of the interpolated start/end state. Keys are strictly increasing in **layer-local** time; easing belongs to the destination key. Values hold outside the keyed interval.
+- Tracks: `translation`, `rotation`, `scale` or `scale_xyz`, `color`, `opacity`, `emissive_intensity`, `scroll_speed`, `distortion_amount`, `dissolve`, `displacement`, `screen_distortion`, `noise_strength`, `fresnel_power`. Color interpolation is linear HDR. Opacity overrides tint alpha; the material retains the original quadratic tint fade.
+- `variation` accepts `translation`, `rotation`, fractional `scale` (0–1) and positive `delay`. A fixed cast seed reproduces the same samples.
+- An event may specify `name`, `spawn`, or both, with optional `count` and `interval`. A spawn embeds one cycle of the named recipe at that time. Nesting is limited to 32 levels and 16,384 expanded layers/events. Listen for `MagicFxMarker` messages for audio or gameplay cues, and `MagicFxInstanceChildAdded` for layer entities. Catch-up emits markers for at most the latest 64 cycles per frame.
 
+### Geometry and materials
 
-### Billboarding 
+`Standard`, `Billboard` and `BillboardVertically` require a named mesh. Other styles generate their own. Configure them under `geometry`:
 
-To use billboarding on meshes, you must insert a MagicFxBillboardTarget component to your camera. 
+| Style | Controls |
+| --- | --- |
+| `Beam` | `width`, `pulse` for a traveling flare, target endpoint |
+| `Lightning` | `segments`, `branches`, `jitter`, `flicker_hz`, target endpoint |
+| `Arc` | `arc_height`, `segments`, target endpoint |
+| `Trail` | `trail_seconds`, `segments`, `width`; records world motion |
+| `Ribbon` | `points` (local polyline), `width` |
+| `Orbit` | `radius`, `angular_speed`, `count` |
+| `Emitter` | `count`, `speed`, `gravity`, `width` |
+| `GroundDecal` | `radius`, `decal_offset`; local XZ quad, not a terrain projector |
+
+`surface` controls `blend` (`Additive`, `Alpha`, `Multiply`, `Opaque`), `radial_uv`, two scrolling noise fields, a three-stop linear RGBA `color_ramp`, `dissolve`, `edge_color`, `edge_width`, `displacement` and `emissive_intensity`. Supply `DepthPrepass` on the camera for `soft_intersection` and `ScreenSpaceTransmission` for `screen_distortion`. Use an unlit, double-sided prototype for glowing strips. Texture, mask, flipbook grid and Fresnel settings live on `MagicFxMaterialBase`.
+
+## Playback and migration from 0.19
+
+- Replace `MagicFxVariantComponent { magic_fx, start_time }` with `MagicFx::new(variant)` or `.at(age)` for a catch-up spawn. `duration` replaces `max_time_offset`; `from_manifest` no longer needs the unused asset resources. `MagicFxSet` replaces `MagixFxStandardUpdateSet`.
+- Query `&mut MagicFx` to `pause`, `resume`, `set_speed`, `seek(Duration)` or `stop(fade_duration)`. `position()` reports the local playhead. Seeking does not replay audio markers. Trails clear their history on seek and cannot reconstruct motion that was not recorded. A zero fade stops immediately on the next update. Use a transparent material for a visible fade.
+- Existing start/end RON layers are supported. A `Beam` now generates its own camera-facing strip. Use `geometry.width` to size it. External authoring tools can deserialize, validate, sample `Tracks`, and serialize the same manifests. Reload by recompiling changed assets and spawning the new variant; already-running casts retain their original recipe.
+
+MIT license.

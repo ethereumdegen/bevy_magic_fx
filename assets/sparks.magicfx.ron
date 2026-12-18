@@ -1,0 +1,8 @@
+(
+    magic_fx_instances: [(
+        shader_variant_name: "plasma", fx_style: Emitter, end_time_offset: 0.75,
+        geometry: (count: 35, width: 0.045, speed: 2.0, gravity: 2.0),
+        variation: (rotation: (3.14, 0.0, 0.0), scale: 0.15, delay: 0.05),
+        tracks: (opacity: [(time: 0.0, value: 1.0), (time: 0.75, value: 0.0)]),
+    )],
+)

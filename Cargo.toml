@@ -1,38 +1,22 @@
 [package]
 name = "bevy_magic_fx"
- 
-version = "0.19.0"
- 
+version = "0.20.0"
 license = "MIT"
-description = "Define mesh-based vfx in serialized files"
-edition = "2024" 
-autoexamples = false
-
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+description = "Data-driven mesh effects, keyframes and procedural spell geometry for Bevy"
+repository = "https://github.com/ethereumdegen/bevy_magic_fx"
+edition = "2024"
+rust-version = "1.97.1"
+keywords = ["bevy", "vfx", "animation", "gamedev"]
+categories = ["game-development", "graphics"]
 
 [dependencies]
-
-bevy = { version = "0.19.1", features=["tga","png"] }
-
-# bevy = { version = "0.15.0", features = ["tga"] }
-bevy_obj = {version = "0.19" , features =["mesh"], default-features= false }
- 
-bevy_common_assets = { version = "0.17", features = ["ron", "toml"] }
-
+bevy = { version = "0.20.1", features = ["serialize", "tga", "png"] }
+bevy_common_assets = { version = "0.18", features = ["ron"] }
+bevy_materialize = "0.12"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-ron = "0.8.1"
- 
-bevy_materialize = {version="0.11.0"   }
 
-# bevy_shader_utils = "0.7.0"
+[dev-dependencies]
+ron = "0.12"
 
-
-[[example]]
-name = "basic"
-path = "examples/basic.rs"
-
-
-
-
- 
+[profile.dev]
+debug = 0

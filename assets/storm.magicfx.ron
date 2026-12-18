@@ -1,0 +1,41 @@
+(
+    repeating: true,
+    max_time: Some(2.0),
+    magic_fx_instances: [
+        (
+            shader_variant_name: "plasma", mesh_name: "orb", end_time_offset: 2.0,
+            surface: Some((blend: Some(Alpha), noise_strength: 0.55, radial_uv: true, soft_intersection: 0.3,
+                displacement: 0.06, emissive_intensity: 1.5)),
+            tracks: (
+                scale: [(time: 0.0, value: 0.35), (time: 0.45, value: 0.62, ease: CubicOut),
+                    (time: 1.6, value: 0.46), (time: 2.0, value: 0.35)],
+                dissolve: [(time: 0.0, value: 0.4), (time: 0.7, value: 0.05), (time: 2.0, value: 0.4)],
+            ),
+        ),
+        (
+            shader_variant_name: "plasma", fx_style: Lightning, end_time_offset: 2.0,
+            geometry: (segments: 28, width: 0.045, branches: 5, jitter: 0.19),
+        ),
+        (
+            shader_variant_name: "plasma", fx_style: Arc, end_time_offset: 2.0,
+            geometry: (width: 0.018, arc_height: 0.8),
+        ),
+        (
+            shader_variant_name: "plasma", fx_style: Orbit, end_time_offset: 2.0,
+            geometry: (radius: 0.86, width: 0.065, count: 7, angular_speed: 3.1415927),
+            surface: Some((blend: Some(Opaque))),
+        ),
+        (
+            shader_variant_name: "plasma", fx_style: GroundDecal, end_time_offset: 2.0,
+            start_transform: (translation: (0., -0.8, 0.), rotation: (0., 0., 0.), scale: (1., 1., 1.)),
+            end_transform: (translation: (0., -0.8, 0.), rotation: (0., 0., 0.), scale: (1., 1., 1.)),
+            geometry: (radius: 0.7),
+            surface: Some((blend: Some(Multiply), radial_uv: true, noise_strength: 1.0, dissolve: 0.45)),
+        ),
+        (
+            shader_variant_name: "plasma", fx_style: Beam, end_time_offset: 2.0,
+            geometry: (width: 0.19, pulse: true),
+        ),
+    ],
+    events: [(time: 0.15, spawn: "sparks", name: "crackle", count: 3, interval: 0.5)],
+)

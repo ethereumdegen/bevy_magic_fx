@@ -1,731 +1,513 @@
-use crate::rotate_to::{get_rotate_towards,UpDirection};
- 
- use bevy::ecs::relationship::Relationship;
+//! Runtime controls, timeline messages and layer sampling.
+#[cfg(test)]
+mod tests;
+use std::{sync::Arc, time::Duration};
 
-use std::ops::Mul;
-use std::{ops::Div, time::Duration};
+use bevy::{light::NotShadowCaster, prelude::*};
+use bevy_materialize::{generic_material::GenericMaterial3d, prelude::GenericMaterial};
 
-use bevy::prelude::*;
-
-
-// use bevy:: render:: view::{RenderLayers }; 
-
-use crate::magic_fx_variant::MagicFxStyle;
 use crate::{
-    magicfx_material::{ MagicFxMaterial, MagicFxMaterialBase  }, 
-    magic_fx_variant::{MagicFxInstance, MagicFxVariant},
-     util::{lerp_euler_transforms,lerp_colors}
+    geometry::{GeometryFrame, GeometryState},
+    magic_fx_beam::MagicFxBeamComponent,
+    magic_fx_variant::{MagicFxInstance, MagicFxStyle, MagicFxVariant, Variation},
+    magicfx_material::{MagicFxMaterial, MagicFxMaterialUniforms},
+    util::{lerp_colors, lerp_euler_transforms},
 };
 
+/// Spawn on an effect root. Use `ChildOf` or `from_entity` for a bone or socket.
+/// Casts share compiled recipes; each has its own clock, seed and material animation.
 #[derive(Component)]
-pub struct MagicFxVariantComponent {
-    pub magic_fx: MagicFxVariant,
-    pub start_time: Duration,
+#[require(Transform, Visibility)]
+pub struct MagicFx {
+    variant: MagicFxVariant,
+    elapsed: f64,
+    started: bool,
+    seeked: bool,
+    discontinuity: bool,
+    paused: bool,
+    speed: f32,
+    color: LinearRgba,
+    intensity: f32,
+    radius: f32,
+    seed: u64,
+    source: Option<Entity>,
+    target: Option<Entity>,
+    fade: Option<(f64, f64)>,
 }
 
-
+impl MagicFx {
+    pub fn new(variant: MagicFxVariant) -> Self {
+        Self {
+            variant,
+            elapsed: 0.,
+            started: false,
+            seeked: false,
+            discontinuity: false,
+            paused: false,
+            speed: 1.,
+            color: LinearRgba::WHITE,
+            intensity: 1.,
+            radius: 1.,
+            seed: 0,
+            source: None,
+            target: None,
+            fade: None,
+        }
+    }
+    pub fn with_color(mut self, color: Color) -> Self {
+        self.color = color.to_linear();
+        self
+    }
+    pub fn with_intensity(mut self, intensity: f32) -> Self {
+        assert!(intensity.is_finite() && intensity >= 0.);
+        self.intensity = intensity;
+        self
+    }
+    pub fn with_radius(mut self, radius: f32) -> Self {
+        assert!(radius.is_finite() && radius >= 0.);
+        self.radius = radius;
+        self
+    }
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+    pub fn with_speed(mut self, speed: f32) -> Self {
+        self.set_speed(speed);
+        self
+    }
+    pub fn looping(mut self) -> Self {
+        self.variant.repeating = true;
+        self
+    }
+    pub fn from_entity(mut self, entity: Entity) -> Self {
+        self.source = Some(entity);
+        self
+    }
+    pub fn to_entity(mut self, entity: Entity) -> Self {
+        self.target = Some(entity);
+        self
+    }
+    pub fn at(mut self, age: Duration) -> Self {
+        self.seek(age);
+        self
+    }
+    pub fn set_speed(&mut self, speed: f32) {
+        assert!(speed.is_finite() && speed >= 0.);
+        self.speed = speed;
+    }
+    pub fn pause(&mut self) {
+        self.paused = true;
+    }
+    pub fn resume(&mut self) {
+        self.paused = false;
+    }
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+    pub fn duration(&self) -> Duration {
+        self.variant.duration
+    }
+    pub fn position(&self) -> Duration {
+        Duration::from_secs_f64(self.elapsed)
+    }
+    /// Seek without replaying intervening markers. A paused one-shot can inspect its last frame.
+    pub fn seek(&mut self, age: Duration) {
+        self.elapsed = self.wrap(age.as_secs_f64());
+        self.seeked = true;
+    }
+    /// Fade in virtual seconds independently of playback speed, even while paused.
+    pub fn stop(&mut self, fade: Duration) {
+        let seconds = fade.as_secs_f64();
+        self.fade = Some((seconds, seconds));
+    }
+    fn wrap(&self, time: f64) -> f64 {
+        let duration = self.duration().as_secs_f64();
+        if self.variant.repeating {
+            time % duration
+        } else {
+            time.min(duration)
+        }
+    }
+    fn advance(&mut self, delta: f64, mut emit: impl FnMut(Arc<str>)) -> bool {
+        if let Some((remaining, _)) = &mut self.fade {
+            *remaining -= delta;
+            if *remaining <= 0. {
+                return false;
+            }
+        }
+        let first = !self.started;
+        self.started = true;
+        self.discontinuity = std::mem::take(&mut self.seeked);
+        if self.discontinuity {
+            return true;
+        }
+        let step = if first || self.paused {
+            0.
+        } else {
+            delta * self.speed as f64
+        };
+        let end = self.elapsed + step;
+        let length = self.duration().as_secs_f64();
+        if !self.variant.markers.is_empty() && (first || step > 0.) {
+            // Catch up across loop boundaries, but limit a pathological clock jump or
+            // nanosecond loop to the most recent 64 cycles rather than starving the app.
+            let cycles = if self.variant.repeating {
+                (end / length) as u64
+            } else {
+                0
+            };
+            for cycle in cycles.saturating_sub(63)..=cycles {
+                for (time, name) in self.variant.markers.iter() {
+                    let at = cycle as f64 * length + time;
+                    if (first || at > self.elapsed) && at <= end {
+                        emit(name.clone());
+                    }
+                }
+            }
+        }
+        self.discontinuity = self.variant.repeating && end >= length;
+        self.elapsed = self.wrap(end);
+        self.variant.repeating || self.paused || end <= length
+    }
+}
 
 #[derive(Component)]
-pub struct MagicFxBillboardTarget {
-     
-}
+pub struct MagicFxBillboardTarget {}
 
-
-/*
+/// Put this on a layer to take over its transform while retaining timing and materials.
 #[derive(Component)]
-pub struct MagicFxBillboardComponent {
-     
-}
-
-#[derive(Component)]
-pub struct MagicFxStandardRotationComponent {
-     
-}
-
-*/
-
-
-
-#[derive(Component)]
-pub struct MagicFxInstanceComponent {
-    pub instance: MagicFxInstance,
-  //  pub start_time: Duration, // find from parent 
-}
-
-
-
-pub(crate) fn magic_fx_comp_plugin(app: &mut App) {
-    
-    app 
-       .add_message::<MagicFxInstanceChildAdded>()
-        .add_systems(Update,( 
-
-                 update_magic_fx_variants_added,
-
-                 update_magic_fx_variants,
-
-                 update_magic_fx_instances_visibility,
-                  update_magic_fx_instances_translation_scale,
-                  update_magicfx_standard_rotation,
-                  update_magicfx_billboard_rotation,
-                  update_magicfx_billboard_vertical_rotation,
-                  update_magicfx_anim_frames,
-                  update_magicfx_tint_color
-
-
-
-
-                ) .chain() 
-                .in_set( MagixFxStandardUpdateSet )
-            ) 
-
-        .add_systems(PostUpdate, update_magic_fx_variants_despawn )
-       
-       ;
-
-}
+pub struct MagicFxNoAutoTransform;
 
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
-pub struct MagixFxStandardUpdateSet;
+pub struct MagicFxSet;
 
-
-
-
-#[derive(Component,Debug,Clone)]
-pub struct MagicFxNoAutoTransform; 
-
-
-
-
-#[derive(Message,Debug,Clone)]
+#[derive(Message, Debug, Clone)]
 pub struct MagicFxInstanceChildAdded {
     pub parent: Entity,
-    pub child: Entity 
+    pub child: Entity,
+    pub index: usize,
 }
 
-/*
+#[derive(Message, Debug, Clone)]
+pub struct MagicFxMarker {
+    pub root: Entity,
+    pub name: Arc<str>,
+}
 
-build plugins for the above comps
+#[derive(Component)]
+struct Layer {
+    index: usize,
+    seed: u64,
+    variation: Variation,
+}
 
-*/
+pub(crate) fn magic_fx_comp_plugin(app: &mut App) {
+    app.add_message::<MagicFxInstanceChildAdded>()
+        .add_message::<MagicFxMarker>()
+        .add_systems(
+            Update,
+            (spawn_layers, bind_materials, advance_clocks, sample_layers)
+                .chain()
+                .in_set(MagicFxSet),
+        );
+}
 
-pub fn update_magic_fx_variants_added(
+// SplitMix64 counter sampling. Independent channels stay reproducible across frame rates.
+pub(crate) fn random(seed: u64, index: u64) -> f32 {
+    let mut z = seed.wrapping_add(index.wrapping_add(1).wrapping_mul(0x9e3779b97f4a7c15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    ((z ^ (z >> 31)) >> 40) as f32 / 16777216.
+}
+
+fn vary(seed: u64, v: Variation) -> Variation {
+    let signed = |i| 2. * random(seed, i) - 1.;
+    Variation {
+        translation: v.translation * Vec3::new(signed(0), signed(1), signed(2)),
+        rotation: v.rotation * Vec3::new(signed(3), signed(4), signed(5)),
+        scale: 1. + v.scale * signed(6),
+        delay: v.delay * random(seed, 7),
+    }
+}
+
+fn spawn_layers(
     mut commands: Commands,
-    magic_fx_query: Query<(Entity, &MagicFxVariantComponent), Added<MagicFxVariantComponent>>,
-    //time: Res<Time>,
+    roots: Query<(Entity, &MagicFx), Added<MagicFx>>,
+    mut added: MessageWriter<MagicFxInstanceChildAdded>,
 ) {
-    for (fx_entity, magic_fx_comp) in magic_fx_query.iter() {
-        let magic_fx = &magic_fx_comp.magic_fx;
-
-        for instance in magic_fx.magic_fx_instances.iter() {
-            //println!("spawn magic fx instance!!");
-
-            let anim_mat_bundle =  instance.to_anim_material_bundle();
-
-             let style_component = &instance.fx_style;
-
-            let magic_fx_child = commands
-                .spawn(
-                  (
-                  anim_mat_bundle,   //this includes spatial bundle with mesh 
-
-                    MagicFxInstanceComponent {
-                        instance: instance.clone(),
-                       // start_time: time.elapsed(),
-                    },
-                    bevy::light::NotShadowCaster,
-                    ChildOf( fx_entity  ) ,
-                    style_component.clone() ,
-
-                   //  RenderLayers:: layer(2)   // test 
-
-                  )  
-                ) 
-                .id();
-
-           // commands.entity(fx_entity).add_child(magic_fx_child);
-
-           
-
-         //   commands.entity(magic_fx_child).insert( style_component.clone() );
-
-
-           commands.write_message(
-                MagicFxInstanceChildAdded {
-                    parent: fx_entity.clone(),
-                    child: magic_fx_child.clone(), 
-
-                }
-            );
-          
+    for (parent, fx) in &roots {
+        if let Some(source) = fx.source {
+            if commands.get_entity(source).is_err() {
+                commands.entity(parent).despawn();
+                continue;
+            }
+            commands.entity(parent).insert(ChildOf(source));
+        }
+        for (index, instance) in fx.variant.magic_fx_instances.iter().enumerate() {
+            let seed = fx.seed ^ (index as u64).wrapping_mul(0xd6e8feb86659fd93);
+            let style = instance.layer.fx_style;
+            let mut entity = commands.spawn((
+                ChildOf(parent),
+                Mesh3d(instance.mesh_handle.clone()),
+                Visibility::Hidden,
+                NotShadowCaster,
+                style,
+                Layer {
+                    index,
+                    seed,
+                    variation: vary(seed, instance.layer.variation),
+                },
+                PendingMaterial,
+            ));
+            if !matches!(
+                style,
+                MagicFxStyle::Standard
+                    | MagicFxStyle::Billboard
+                    | MagicFxStyle::BillboardVertically
+            ) {
+                entity.insert((
+                    GeometryState::default(),
+                    bevy::camera::visibility::NoFrustumCulling,
+                ));
+            }
+            added.write(MagicFxInstanceChildAdded {
+                parent,
+                child: entity.id(),
+                index,
+            });
         }
     }
 }
 
-pub fn update_magic_fx_variants(
+#[derive(Component)]
+struct PendingMaterial;
+
+/// Resolve handles only when ready. Never animate a shared prototype, including when
+/// the material finishes loading several frames after the effect spawned.
+fn bind_materials(
     mut commands: Commands,
-    mut magic_fx_query: Query<(Entity, &mut MagicFxVariantComponent)>,
-    time: Res<Time>,
+    pending: Query<(Entity, &Layer, &ChildOf), With<PendingMaterial>>,
+    roots: Query<&MagicFx>,
+    generic: Res<Assets<GenericMaterial>>,
+    mut materials: ResMut<Assets<MagicFxMaterial>>,
 ) {
-    let current_time = time.elapsed();
-
-    for (fx_entity, mut magic_fx_comp) in magic_fx_query.iter_mut() {
-        let magic_fx = &magic_fx_comp.magic_fx;
-
-       // let repeating = magic_fx.repeating;
-
-            let Some( max_time_offset ) = magic_fx.max_time_offset else {
-
-               //  magic_fx_comp.start_time = current_time;
-                 
-                continue
-
-            };
-       
-            if current_time > magic_fx_comp.start_time + max_time_offset {
-                
-                 if magic_fx.repeating {
-                    //reset 
-                     magic_fx_comp.start_time = current_time;
-                     
-                     }else { 
-
-                    commands.entity(fx_entity).try_insert(DespawnVFX);
-                }
-            }
-        
-    }
-}
-
-
-//careful w this 
-#[derive(Component)] 
-pub struct DespawnVFX;
-
-
-pub fn update_magic_fx_variants_despawn(
-
-    mut commands :Commands, 
-
-       magic_fx_query: Query<(Entity, & MagicFxVariantComponent), With<DespawnVFX>>
-
-){
-
-    for (magicfx_entity, _variant_comp) in magic_fx_query.iter(){
-
-        if let Some(mut cmd) = commands.get_entity( magicfx_entity  ).ok() {
-
-
-            cmd.despawn(); 
-        }
-
-
-
-
-    } 
-
-}
-
-pub fn update_magic_fx_instances_visibility(
-    mut magic_fx_instance_query: Query<(
-        Entity,
-        &mut Visibility,
-        
-        &MagicFxInstanceComponent,
-        &ChildOf
-    )>,
-
-    magic_fx_variant_query: Query<&MagicFxVariantComponent>,
-    time: Res<Time>,
-) {
-    let current_time = time.elapsed();
-
-    for (entity, mut fx_visibility, instance_comp, parent) in magic_fx_instance_query.iter_mut() {
-       
-        let Some(magic_fx_variant) = magic_fx_variant_query.get( parent.parent()  ).ok() else {continue};
-
-
-        let instance = &instance_comp.instance;
-       // let is_billboarded = &instance.billboard_mesh;
-        let start_time = magic_fx_variant.start_time + instance.start_time_offset;
-        let end_time = magic_fx_variant.start_time + instance.end_time_offset;
-
-        
-
-
-        let is_visible = magic_fx_variant.magic_fx.repeating ||   current_time >= start_time && current_time <= end_time;
-
-        *fx_visibility = match is_visible {
-            true => Visibility::Inherited,
-            false => Visibility::Hidden,
-        };
-
-        //if not billboarded, that means rotation should occur 
-       
-
-           
-
-          
-
-       // println!("update visibility {:?}", is_visible);
-        //let bundle =  &mut instance.to_bundle() ;
-    }
-}
-
-
-pub fn update_magic_fx_instances_translation_scale(
-    mut magic_fx_instance_query: Query<(
-        Entity,
-         
-        &mut Transform,
-        &MagicFxInstanceComponent,
-        &ChildOf,
-        &MagicFxStyle,
-    )>,
-
-    magic_fx_variant_query: Query<&MagicFxVariantComponent>,
-    time: Res<Time>,
-) {
-    let current_time = time.elapsed();
-
-    for (entity,   mut fx_xform, instance_comp, parent, magic_fx_style) in magic_fx_instance_query.iter_mut() {
-       
-       
-        //if magic_fx_style != &MagicFxStyle::Standard &&  magic_fx_style != &MagicFxStyle::Billboard {
-        //    continue;
-        //}
-
-         let Some(magic_fx_variant) = magic_fx_variant_query.get( parent.parent()  ).ok() else {continue};
-
-
-
-        let instance = &instance_comp.instance;
-        //let is_billboarded = &instance.billboard_mesh;
-        let start_time = magic_fx_variant.start_time + instance.start_time_offset;
-        let end_time = magic_fx_variant.start_time + instance.end_time_offset;
-
-        let transform_easing_function_type =  instance.transform_easing_function ;
-
-
-
-        let is_visible = current_time >= start_time && current_time <= end_time;
- 
-         
-            let start_xform = instance.start_transform.clone();
-            let end_xform = instance.end_transform.clone();
-
-            if is_visible {
-                let duration = end_time.as_secs_f32() - start_time.as_secs_f32();
-                let elapsed = current_time.as_secs_f32() - start_time.as_secs_f32();
-
-                let lerp_amount: f32 = if duration > 0.0 {
-                    elapsed / duration
-                } else {
-                    0.0
-                }
-                .clamp(0.0, 1.0);
-
-                // Assuming `Transform` struct has a `lerp` function
-                 let new_transform =  lerp_euler_transforms(&start_xform, &end_xform, lerp_amount, transform_easing_function_type).to_transform();
-
-
-                 fx_xform.translation = new_transform.translation;
-                 fx_xform.scale = new_transform.scale;
-
-                 
-            } else {
-                // If not visible, or outside the lerp range, you might want to set it to start or end transform
-                // Adjust this based on your needs, for now, let's assume it resets to start_xform if not visible
-                let new_transform = start_xform.to_transform();
-
-                 fx_xform.translation = new_transform.translation;
-                 fx_xform.scale = new_transform.scale;
-
-                   
-            }
-
-          
-
-       // println!("update visibility {:?}", is_visible);
-        //let bundle =  &mut instance.to_bundle() ;
-    }
-}
-
-
-pub fn update_magicfx_standard_rotation(
-    mut magic_fx_instance_query: Query<(
-        Entity,
-         
-        &mut Transform,
-        &MagicFxInstanceComponent,
-        &ChildOf,
-        &MagicFxStyle
-    )  >,
-
-    magic_fx_variant_query: Query<&MagicFxVariantComponent>,
-    time: Res<Time>,
-) {
-    let current_time = time.elapsed();
-
-    for (entity,   mut fx_xform, instance_comp, parent, magic_fx_style) in magic_fx_instance_query.iter_mut() {
-       
-       
-        if magic_fx_style != &MagicFxStyle::Standard {
+    for (entity, layer, parent) in &pending {
+        let Ok(fx) = roots.get(parent.parent()) else {
             continue;
-        }
-
-         let Some(magic_fx_variant) = magic_fx_variant_query.get( parent.parent()  ).ok() else {continue};
-
-
-        let instance = &instance_comp.instance;
-        
-        let start_time = magic_fx_variant.start_time + instance.start_time_offset;
-        let end_time = magic_fx_variant.start_time + instance.end_time_offset;
-
-      
-        let ease_function_type = instance.transform_easing_function;
-
-        let is_visible = current_time >= start_time && current_time <= end_time;
- 
-         
-
-            let start_xform = instance.start_transform.clone();
-            let end_xform = instance.end_transform.clone();
-
-            if is_visible {
-                let duration = end_time.as_secs_f32() - start_time.as_secs_f32();
-                let elapsed = current_time.as_secs_f32() - start_time.as_secs_f32();
-
-                let lerp_amount: f32 = if duration > 0.0 {
-                    elapsed / duration
-                } else {
-                    0.0
-                }
-                .clamp(0.0, 1.0);
-
-                // Assuming `Transform` struct has a `lerp` function
-                 let new_transform =  lerp_euler_transforms(&start_xform, &end_xform, lerp_amount, ease_function_type ).to_transform();
-
- 
-                  
-                    fx_xform.rotation = new_transform.rotation;
-                  
-
-            } else {
-                // If not visible, or outside the lerp range, you might want to set it to start or end transform
-                // Adjust this based on your needs, for now, let's assume it resets to start_xform if not visible
-                let new_transform = start_xform.to_transform();
-
-                
-               
-                    fx_xform.rotation = new_transform.rotation;
-                   
-
-
-
-               // *fx_xform = start_xform;
+        };
+        let instance = &fx.variant.magic_fx_instances[layer.index];
+        let handle = &instance.shader_material_handle;
+        let Some(source) = generic.get(handle) else {
+            continue;
+        };
+        let mut child = commands.entity(entity);
+        if let Ok(id) = source.handle.id().try_typed::<MagicFxMaterial>() {
+            let Some(prototype) = materials.get(id) else {
+                continue;
+            };
+            let mut material = prototype.clone();
+            if let Some(surface) = &instance.layer.surface {
+                surface.apply(&mut material);
             }
-
-          
-
-       // println!("update visibility {:?}", is_visible);
-        //let bundle =  &mut instance.to_bundle() ;
+            if !instance.layer.tracks.screen_distortion.is_empty() {
+                material.base.specular_transmission = 1.;
+            }
+            child.insert((
+                Baseline(material.extension.custom_uniforms),
+                MeshMaterial3d(materials.add(material)),
+            ));
+        } else {
+            // Non-MagicFX materials still support motion, attachments and geometry.
+            child.insert(GenericMaterial3d(handle.clone()));
+        }
+        child.remove::<PendingMaterial>();
     }
 }
 
-
-
-
-pub fn update_magicfx_anim_frames(
-      magic_fx_instance_query: Query<(
-        Entity,
-        &MagicFxInstanceComponent,
- 
-        &MeshMaterial3d< MagicFxMaterial >,
-        &ChildOf
-    )  >,
-
-    mut animated_material_assets: ResMut<Assets< MagicFxMaterial >>,
- 
-
-    magic_fx_variant_query: Query<&MagicFxVariantComponent>,
+fn advance_clocks(
+    mut commands: Commands,
     time: Res<Time>,
+    mut roots: Query<(Entity, &mut MagicFx)>,
+    mut events: MessageWriter<MagicFxMarker>,
+    transforms: Query<&GlobalTransform>,
 ) {
-    let current_time = time.elapsed();
-
-    for (entity, instance_comp, anim_mat_handle, parent) in magic_fx_instance_query.iter() {
-       
-        let Some(magic_fx_variant) = magic_fx_variant_query.get( parent.parent()  ).ok() else {continue};
-
-
-        let instance = &instance_comp.instance;
-        
-        let start_time = magic_fx_variant.start_time + instance.start_time_offset;
-        let end_time = magic_fx_variant.start_time + instance.end_time_offset;
-      
-
-        if let Some(mut anim_mat) = animated_material_assets.get_mut(anim_mat_handle){
-
-
-             let total_frames = anim_mat.extension.custom_uniforms.animation_frame_dimension.x as u32 * anim_mat.extension.custom_uniforms.animation_frame_dimension.y as u32;
-            
-              if total_frames <= 1 {continue};
-
-             let total_run_time = instance.end_time_offset - instance.start_time_offset;
-             let time_per_frame = total_run_time / total_frames;
-
-             let time_since_start = current_time - start_time;
-             let current_frame_index = ( time_since_start.as_millis() /  time_per_frame.as_millis()  ) % total_frames as u128  ;
-
-             // info!("current frame index {:?}", current_frame_index);
-
-             anim_mat.extension.custom_uniforms.current_animation_frame_index = current_frame_index as u32;
-
+    for (root, mut fx) in &mut roots {
+        if fx.target.is_some_and(|target| !transforms.contains(target))
+            || !fx.advance(time.delta_secs_f64(), |name| {
+                events.write(MagicFxMarker { root, name });
+            })
+        {
+            commands.entity(root).despawn();
         }
-      
-
-       
     }
 }
 
+fn frame_index(dim: Vec2, progress: f32) -> u32 {
+    let frames = (dim.x as u32).saturating_mul(dim.y as u32).max(1);
+    ((progress * frames as f32) as u32).min(frames - 1)
+}
 
+fn sample_layer(
+    fx: &MagicFx,
+    instance: &MagicFxInstance,
+    variation: &Variation,
+    mut uniforms: MagicFxMaterialUniforms,
+) -> Option<(Transform, MagicFxMaterialUniforms, f32, f32)> {
+    let layer = &instance.layer;
+    let age = fx.elapsed as f32 - (instance.start + variation.delay);
+    let length = layer.end_time_offset - layer.start_time_offset;
+    if age < 0. || age > length {
+        return None;
+    }
+    let progress = (age / length).min(1.);
+    let mut pose = lerp_euler_transforms(
+        &layer.start_transform,
+        &layer.end_transform,
+        progress,
+        layer.transform_easing_function,
+    );
+    if let Some(start) = layer.start_tint_color.or(layer.end_tint_color) {
+        let end = layer.end_tint_color.unwrap_or(start);
+        uniforms.tint_color =
+            lerp_colors(&start, &end, progress, layer.color_easing_function).to_linear();
+    }
+    layer.tracks.sample(age, &mut pose, &mut uniforms);
+    pose.translation = (pose.translation + variation.translation) * fx.radius;
+    pose.rotation += variation.rotation;
+    pose.scale *= variation.scale * fx.radius;
+    let tint = &mut uniforms.tint_color;
+    tint.red *= fx.color.red * fx.intensity;
+    tint.green *= fx.color.green * fx.intensity;
+    tint.blue *= fx.color.blue * fx.intensity;
+    tint.alpha *= fx.color.alpha * fx.fade.map_or(1., |(left, total)| (left / total) as f32);
+    uniforms.local_time = age;
+    uniforms.current_animation_frame_index =
+        frame_index(uniforms.animation_frame_dimension, progress);
+    Some((pose.to_transform(), uniforms, age, progress))
+}
 
+#[derive(Component)]
+struct Baseline(MagicFxMaterialUniforms);
 
-pub fn update_magicfx_tint_color(
-      magic_fx_instance_query: Query<(
-        Entity,
- 
-        &MagicFxInstanceComponent,
-        &MeshMaterial3d< MagicFxMaterial >,
-        &ChildOf
- 
-    )  >,
-
-    mut animated_material_assets: ResMut<Assets<MagicFxMaterial>>,
- 
-
-    magic_fx_variant_query: Query<&MagicFxVariantComponent>,
-    time: Res<Time>,
+fn sample_layers(
+    roots: Query<
+        (
+            &MagicFx,
+            &Transform,
+            Option<&ChildOf>,
+            Option<&MagicFxBeamComponent>,
+        ),
+        Without<Layer>,
+    >,
+    globals: Query<&GlobalTransform>,
+    cameras: Query<&GlobalTransform, With<MagicFxBillboardTarget>>,
+    mut layers: Query<
+        (
+            &Layer,
+            &ChildOf,
+            &mut Visibility,
+            &mut Transform,
+            &mut Mesh3d,
+            Option<&MeshMaterial3d<MagicFxMaterial>>,
+            Option<&Baseline>,
+            Option<&mut GeometryState>,
+            Has<MagicFxNoAutoTransform>,
+        ),
+        Without<PendingMaterial>,
+    >,
+    mut materials: ResMut<Assets<MagicFxMaterial>>,
+    mut meshes: ResMut<Assets<Mesh>>,
 ) {
-    let current_time = time.elapsed();
-
-    for (entity, instance_comp, anim_mat_handle, parent) in magic_fx_instance_query.iter() {
-       
-        let Some(magic_fx_variant) = magic_fx_variant_query.get( parent.parent()  ).ok() else {continue};
-
-
-        let instance = &instance_comp.instance;
-        
-        let start_time = magic_fx_variant.start_time + instance.start_time_offset;
-        let end_time = magic_fx_variant.start_time + instance.end_time_offset;
-      
-        let color_easing_function_type = instance.color_easing_function; 
-
-         let duration = end_time.as_secs_f32() - start_time.as_secs_f32();
-         let elapsed = current_time.as_secs_f32() - start_time.as_secs_f32();
-
-           let lerp_amount: f32 = if duration > 0.0 {
-                    elapsed / duration
-                } else {
-                    0.0
+    let camera = cameras.single().ok();
+    for (
+        layer,
+        parent,
+        mut visibility,
+        mut transform,
+        mut mesh,
+        material,
+        baseline,
+        state,
+        manual,
+    ) in &mut layers
+    {
+        let Ok((fx, root_pose, owner, beam)) = roots.get(parent.parent()) else {
+            continue;
+        };
+        let instance = &fx.variant.magic_fx_instances[layer.index];
+        let style = instance.layer.fx_style;
+        let mut state = state;
+        if fx.discontinuity
+            && let Some(state) = &mut state
+        {
+            state.clear_history();
+        }
+        let initial = baseline.map_or_else(MagicFxMaterialUniforms::default, |base| base.0);
+        let Some((mut pose, uniforms, age, progress)) =
+            sample_layer(fx, instance, &layer.variation, initial)
+        else {
+            visibility.set_if_neq(Visibility::Hidden);
+            continue;
+        };
+        let mut visible = true;
+        if !manual {
+            if style != MagicFxStyle::Standard {
+                let root = owner
+                    .and_then(|o| globals.get(o.parent()).ok())
+                    .map_or_else(
+                        || GlobalTransform::from(*root_pose),
+                        |global| global.mul_transform(*root_pose),
+                    );
+                if let Some(mut state) = state {
+                    let frame = GeometryFrame {
+                        root,
+                        target: fx
+                            .target
+                            .and_then(|id| globals.get(id).ok())
+                            .map(GlobalTransform::translation)
+                            .or_else(|| beam.and_then(|b| b.end_point)),
+                        camera: camera.map(GlobalTransform::translation),
+                        age,
+                        progress,
+                        seed: layer.seed,
+                    };
+                    visible = state.update(
+                        &instance.layer.geometry,
+                        style,
+                        frame,
+                        &mut pose,
+                        &mut mesh,
+                        &mut meshes,
+                    );
+                } else if let Some(camera) = camera {
+                    let local = root.rotation().inverse();
+                    let mut direction =
+                        local * (camera.translation() - root.transform_point(pose.translation));
+                    let up = if style == MagicFxStyle::BillboardVertically {
+                        direction.y = 0.;
+                        Vec3::Y
+                    } else {
+                        local * *camera.up()
+                    };
+                    if direction.length_squared() > f32::EPSILON {
+                        pose.look_to(direction, up);
+                    }
                 }
-                .clamp(0.0, 1.0);
-
-        if let Some(mut anim_mat) = animated_material_assets.get_mut(anim_mat_handle){
-
-            if let Some(tint_start_color) = instance.start_tint_color{
-
-            if let Some(tint_end_color) = instance.end_tint_color{
-
-                let lerped_tint_color = lerp_colors(&tint_start_color,&tint_end_color,lerp_amount , color_easing_function_type);
-              
-                 anim_mat.extension.custom_uniforms.tint_color = lerped_tint_color.into();
-
-             }
             }
-              ;
-
-            
+            transform.set_if_neq(pose);
         }
-      
-
-       
+        visibility.set_if_neq(if visible {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        });
+        if visible
+            && let Some(handle) = material
+            && let Some(current) = materials.get(handle)
+            && current.extension.custom_uniforms != uniforms
+        {
+            materials.get_mut(handle).unwrap().extension.custom_uniforms = uniforms;
+        }
     }
 }
-
-
-
-
-pub fn update_magicfx_billboard_rotation(
-
-    target_query: Query<Entity, With<MagicFxBillboardTarget> >,
-
-    parent_query: Query<&ChildOf>,
-    global_xform_query: Query<&GlobalTransform>,
-
-    mut magicfx_billboard_query: Query<(Entity, &mut Transform,  &ChildOf, &MagicFxStyle), Without<MagicFxBillboardTarget> >
-
-){
- 
-
-    if let Some(target_entity ) = target_query.single().ok()  {
-
-        
-      
-        for( billboard_entity, mut magicfx_xform,  _parent, magic_fx_style) in magicfx_billboard_query.iter_mut(){
-                
-           if magic_fx_style != &MagicFxStyle::Billboard  {
-                continue;
-            }
-          
-
- 
-
-             let new_rotation = get_rotate_towards (
-                billboard_entity,
-
-                target_entity,
-                 UpDirection::Target,   // use the cameras vertical as billboard vertical 
-                 &parent_query,
-                 &global_xform_query,
-
-
-                );
-
-             if let Some(new_rotation) = new_rotation {
-                magicfx_xform.rotation =  new_rotation ; 
-
-             }
-            
-        }       
-
-
-
-    }
-
-
-}
-
-
-
-
-pub fn update_magicfx_billboard_vertical_rotation(
-
-    target_query: Query<Entity, With<MagicFxBillboardTarget> >,
-
-    parent_query: Query<&ChildOf>,
-    global_xform_query: Query<&GlobalTransform>,
-
-    mut magicfx_billboard_query: Query<(Entity, &mut Transform,  &ChildOf, &MagicFxStyle), Without<MagicFxBillboardTarget> >
-
-){
- 
-
-    if let Some(target_entity ) = target_query.single().ok()  {
-
-    //let Some(target_xform) = global_xform_query.get(target_entity).ok() else {return};
-    
-
-       
-      
-        for( billboard_entity, mut magicfx_xform,  _parent, magic_fx_style) in magicfx_billboard_query.iter_mut(){
-                
-           if magic_fx_style != &MagicFxStyle::BillboardVertically  {
-                continue;
-            }
-          
-
- 
-
-             let new_rotation = get_rotate_towards (
-                billboard_entity,
-
-                target_entity,
-                 UpDirection::Parent,   // use the parents vertical as billboarding vertical 
-                 &parent_query,
-                 &global_xform_query,
-
-
-                );
-
-             if let Some(new_rotation) = new_rotation {
-                magicfx_xform.rotation =  new_rotation ; 
-
-             }
-            
-        }       
-
-
-
-    }
-
-
-}
-
-
-/* 
-pub fn update_magicfx_billboard_vertical_rotation(
-
-    target_query: Query<Entity, With<MagicFxBillboardTarget> >,
-
-    global_xform_query: Query<&GlobalTransform>,
-
-    mut magicfx_billboard_query: Query<(Entity, &mut Transform,  &Parent, &MagicFxStyle), Without<MagicFxBillboardTarget> >
-
-){
-
-    //let target_xform = target_query.get_single().cloned() ;
-
-    if let Some(target_entity ) = target_query.get_single().ok()  {
-
-        let Some(target_xform) = global_xform_query.get(target_entity).ok() else {return};
-    
-
-       
-      
-        for( billboard_entity, mut magicfx_xform,  parent, magic_fx_style) in magicfx_billboard_query.iter_mut(){
-            
-
-             if magic_fx_style != &MagicFxStyle::BillboardVertically {
-                continue;
-            }
-          
-
-            let Some(magicfx_global_xform) = global_xform_query.get(billboard_entity).ok() else {continue};
-
-            let parent_entity = parent.get();
-
-             let Some(parent_global_xform) = global_xform_query.get(parent_entity).ok() else {continue};
-
-
-
-         
-            let dir = (target_xform.translation() - magicfx_global_xform.translation()).normalize();
-
-            // Calculate yaw and pitch
-            let yaw = -dir.z.atan2(dir.x);
-            let pitch = -dir.y.asin();
-
-
-            let (_, parent_rotation , _ ) = parent_global_xform.to_scale_rotation_translation();
-            let corrective_rotation = parent_rotation.inverse();
-
-        //    magicfx_xform.rotation = magicfx_xform.rotation * corrective_rotation;// now its global rot should be identity 
-
-            // Create quaternion from yaw and pitch
-            let yaw_rotation = Quat::from_rotation_y(yaw);
-         //   let pitch_rotation = Quat::from_rotation_x(pitch);
-
-            // Combine rotations
-            magicfx_xform.rotation = yaw_rotation * corrective_rotation ; // * pitch_rotation;
-
-
-        }       
-
-
-
-    }
-
-
-}
-*/

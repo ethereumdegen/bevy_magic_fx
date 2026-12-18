@@ -1,65 +1,59 @@
-
-
 /*
 
-    code taken from bevy_mod_lookat 
+    code taken from bevy_mod_lookat
     https://github.com/TotalKrill/bevy_mod_lookat/blob/main/src/lib.rs
 
 */
 use bevy::ecs::relationship::Relationship;
-use bevy::prelude::*; 
+use bevy::prelude::*;
 
 pub enum UpDirection {
-
     Target,
     Dir(Dir3),
-    Parent, 
-
+    Parent,
 }
 
-
 pub fn get_rotate_towards(
-    rotating_entity: Entity, 
+    rotating_entity: Entity,
 
     target_entity: Entity,
-    //parent: Option<Entity>, 
+    //parent: Option<Entity>,
+    up_direction: UpDirection,
 
-    up_direction:  UpDirection, 
- 
     parent_query: &Query<&ChildOf>,
     global_transforms: &Query<&GlobalTransform>, // potential_targets
 
-   // mut rotators: Query<(&mut Transform, &GlobalTransform, Option<&Parent>, &RotateTo)>, // the ones to rotate
+                                                 // mut rotators: Query<(&mut Transform, &GlobalTransform, Option<&Parent>, &RotateTo)>, // the ones to rotate
 ) -> Option<Quat> {
-   // for (mut rotator_t, rotator_gt, parent, target) in rotators.iter_mut() {
-       let  rotator_gt  = global_transforms.get( rotating_entity ).ok() ?;
-        let  target_gt  = global_transforms.get( target_entity ) .ok() ?;
+    // for (mut rotator_t, rotator_gt, parent, target) in rotators.iter_mut() {
+    let rotator_gt = global_transforms.get(rotating_entity).ok()?;
+    let target_gt = global_transforms.get(target_entity).ok()?;
 
-        let parent_gt = if let Some(parent_e) = parent_query.get(rotating_entity).ok() {
-            global_transforms.get(parent_e.get()).ok()
-        } else {
-            return None
-        };
+    let parent_gt = if let Some(parent_e) = parent_query.get(rotating_entity).ok() {
+        global_transforms.get(parent_e.get()).ok()
+    } else {
+        return None;
+    };
 
-        let updir = match  up_direction  {
-            UpDirection::Target => target_gt.up(),
-            UpDirection::Dir(dir) => dir,
-            UpDirection::Parent => {
-                if let Some(parent_gt) = parent_gt {
-                    parent_gt.up()
-                } else {
-                    // if there is no parent, fallback to bevy up direction
-                    Dir3::Y
-                }
+    let updir = match up_direction {
+        UpDirection::Target => target_gt.up(),
+        UpDirection::Dir(dir) => dir,
+        UpDirection::Parent => {
+            if let Some(parent_gt) = parent_gt {
+                parent_gt.up()
+            } else {
+                // if there is no parent, fallback to bevy up direction
+                Dir3::Y
             }
-        };
+        }
+    };
 
-        let rotation = calculate_local_rotation_to_target(rotator_gt, target_gt, parent_gt, updir);
+    let rotation = calculate_local_rotation_to_target(rotator_gt, target_gt, parent_gt, updir);
 
-        Some(rotation)
+    Some(rotation)
 
-        //rotator_t.rotation = rotation;
-   // }
+    //rotator_t.rotation = rotation;
+    // }
 }
 
 /// Calculates the local rotation on a rotator towards a target, adjusting for rotations of eventual parents, with the selected rotator up direction.

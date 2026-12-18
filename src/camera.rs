@@ -7,8 +7,6 @@ pub fn update_camera_look(
 ) {
     const MOUSE_SENSITIVITY: f32 = 2.0;
 
-   
-
     // Accumulate mouse delta
     let mut delta: Vec2 = Vec2::ZERO;
     for event in event_reader.read() {
