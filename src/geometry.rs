@@ -7,6 +7,7 @@ use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::ground::Ground;
 use crate::magic_fx::random;
 use crate::magic_fx_variant::MagicFxStyle;
 
@@ -96,6 +97,83 @@ impl MagicFxSprites {
     }
 }
 
+/// Live points for `MagicFxStyle::Path`. Refill on the root before `MagicFxSet`.
+/// Unlike `MagicFxLines`, consecutive points share edges, so a texture runs unbroken
+/// along the whole strip. One root can hold several strips.
+#[derive(Component, Default)]
+pub struct MagicFxPath {
+    points: Vec<PathPoint>,
+    strips: Vec<Strip>,
+}
+
+struct PathPoint {
+    at: Vec3,
+    width: f32,
+    tint: LinearRgba,
+}
+
+struct Strip {
+    start: usize,
+    closed: bool,
+}
+
+impl MagicFxPath {
+    pub fn clear(&mut self) {
+        self.points.clear();
+        self.strips.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.points.is_empty()
+    }
+
+    /// Start another strip. A closed strip joins its last point to its first.
+    pub fn begin(&mut self, closed: bool) {
+        self.strips.push(Strip {
+            start: self.points.len(),
+            closed,
+        });
+    }
+
+    /// Append a layer-local point. `width` multiplies `geometry.width`.
+    /// Repeated and non-finite points are skipped.
+    pub fn point(&mut self, at: Vec3, width: f32, tint: Color) {
+        if self.strips.is_empty() {
+            self.begin(false);
+        }
+        let start = self.strips.last().unwrap().start;
+        if at.is_finite()
+            && width.is_finite()
+            && self.points[start..].last().is_none_or(|p| p.at != at)
+        {
+            self.points.push(PathPoint {
+                at,
+                width,
+                tint: tint.to_linear(),
+            });
+        }
+    }
+
+    fn strips(&self) -> impl Iterator<Item = (&[PathPoint], bool)> {
+        self.strips.iter().enumerate().map(|(i, strip)| {
+            let end = self
+                .strips
+                .get(i + 1)
+                .map_or(self.points.len(), |s| s.start);
+            (&self.points[strip.start..end], strip.closed)
+        })
+    }
+}
+
+/// How a `Path` layer turns its strips.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Facing {
+    #[default]
+    Camera,
+    /// Stand up from the points along local +Y, like a curtain. UV.x runs from foot to top.
+    Up,
+}
+
 /// Geometry parameters for one layer. Unused settings can be omitted from RON.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -135,6 +213,13 @@ pub struct Geometry {
     pub inner_radius: f32,
     /// GroundDecal and GroundDisc: lift from local XZ to avoid z-fighting.
     pub decal_offset: f32,
+    /// Path: how the strip turns.
+    pub facing: Facing,
+    /// Path: length of one texture repeat, or zero to stretch it over the whole strip.
+    /// A closed strip rounds to a whole number of repeats.
+    pub tile: f32,
+    /// GroundProjector: the shape and its look.
+    pub ground: Ground,
 }
 
 impl Default for Geometry {
@@ -156,6 +241,9 @@ impl Default for Geometry {
             gravity: 9.81,
             inner_radius: 0.,
             decal_offset: 0.005,
+            facing: Facing::Camera,
+            tile: 0.,
+            ground: Ground::default(),
         }
     }
 }
@@ -172,7 +260,11 @@ impl Geometry {
                 return Err(format!("geometry.{field} must be finite and positive"));
             }
         }
-        for (field, value) in [("jitter", self.jitter), ("flicker_hz", self.flicker_hz)] {
+        for (field, value) in [
+            ("jitter", self.jitter),
+            ("flicker_hz", self.flicker_hz),
+            ("tile", self.tile),
+        ] {
             if !value.is_finite() || value < 0.0 {
                 return Err(format!("geometry.{field} must be finite and nonnegative"));
             }
@@ -212,6 +304,9 @@ impl Geometry {
 
     pub fn validate_for(&self, style: MagicFxStyle) -> Result<(), String> {
         self.validate()?;
+        if style == MagicFxStyle::GroundProjector {
+            self.ground.validate()?;
+        }
         if style == MagicFxStyle::GroundDisc
             && (self.segments < 3 || !(0.0..self.radius).contains(&self.inner_radius))
         {
@@ -240,6 +335,7 @@ pub(crate) struct GeometryFrame<'a> {
     pub trajectory: Option<&'a MagicFxTrajectory>,
     pub lines: Option<&'a MagicFxLines>,
     pub sprites: Option<&'a MagicFxSprites>,
+    pub path: Option<&'a MagicFxPath>,
     pub sweep: Option<f32>,
     pub inner_radius: Option<f32>,
     pub target: Option<Vec3>,
@@ -275,6 +371,13 @@ impl GeometryState {
         meshes: &mut Assets<Mesh>,
     ) -> bool {
         use MagicFxStyle::*;
+        if style == GroundProjector {
+            if self.generated != Some((style, mesh.0.id())) || !meshes.contains(&mesh.0) {
+                mesh.0 = meshes.add(Cuboid::from_length(1.));
+                self.generated = Some((style, mesh.0.id()));
+            }
+            return true;
+        }
         if style == GroundDisc {
             let inner = frame.inner_radius.unwrap_or(config.inner_radius);
             if !(0.0..config.radius).contains(&inner) {
@@ -414,8 +517,11 @@ impl GeometryState {
             Emitter if frame.progress >= 1.0 => return false,
             Lines if frame.lines.is_none_or(MagicFxLines::is_empty) => return false,
             Sprites if frame.sprites.is_none_or(MagicFxSprites::is_empty) => return false,
-            Orbit | Emitter | Ribbon | Lightning | Lines | Sprites => (),
-            Standard | Billboard | BillboardVertically | GroundDisc => return false,
+            Path if frame.path.is_none_or(MagicFxPath::is_empty) => return false,
+            Orbit | Emitter | Ribbon | Lightning | Lines | Sprites | Path => (),
+            Standard | Billboard | BillboardVertically | GroundDisc | GroundProjector => {
+                return false;
+            }
         }
 
         // Never edit the original handle: a legacy beam may reference a mesh
@@ -446,6 +552,10 @@ impl GeometryState {
                 )
             });
             Surface::quads(&mut asset, quads);
+            return true;
+        }
+        if style == Path {
+            Surface::path(&mut asset, frame.path.unwrap(), config, camera);
             return true;
         }
         if style == Sprites {
@@ -640,6 +750,88 @@ impl Surface {
         mesh.insert_indices(Indices::U32(indices));
     }
 
+    fn path(mesh: &mut Mesh, path: &MagicFxPath, config: &Geometry, camera: Option<Vec3>) {
+        let mut indices = match mesh.remove_indices() {
+            Some(Indices::U32(v)) => v,
+            _ => Vec::new(),
+        };
+        let mut colors = match mesh.remove_attribute(Mesh::ATTRIBUTE_COLOR) {
+            Some(VertexAttributeValues::Float32x4(v)) => v,
+            _ => Vec::new(),
+        };
+        indices.clear();
+        colors.clear();
+        let mut surface = Self::take(mesh);
+        for (points, closed) in path.strips() {
+            // A loop that already repeats its first point must not close on itself twice.
+            let repeated =
+                closed && points.len() > 1 && points[0].at == points[points.len() - 1].at;
+            let points = &points[..points.len() - usize::from(repeated)];
+            let n = points.len();
+            if n < 2 {
+                continue;
+            }
+            let at = |i: usize| &points[i % n];
+            let last = if closed { n } else { n - 1 };
+            let length: f32 = (0..last).map(|i| at(i).at.distance(at(i + 1).at)).sum();
+            let repeats = match config.tile {
+                tile if tile <= 0. => 1.,
+                tile if closed => (length / tile).round().max(1.),
+                tile => length / tile,
+            };
+            let mut along = 0.;
+            for i in 0..=last {
+                let point = at(i);
+                let next = if closed || i < last {
+                    at(i + 1).at
+                } else {
+                    point.at
+                };
+                let prev = if i > 0 {
+                    at(i - 1).at
+                } else if closed {
+                    at(n - 1).at
+                } else {
+                    point.at
+                };
+                // A path can fold exactly back on itself at a control point.
+                let axis = (next - prev)
+                    .try_normalize()
+                    .unwrap_or_else(|| (next - point.at).normalize_or(Vec3::Y));
+                let width = config.width * point.width;
+                let (right, sides) = match config.facing {
+                    Facing::Camera => {
+                        let right = strip_right(axis, point.at, camera);
+                        (
+                            right,
+                            [
+                                point.at - right * (0.5 * width),
+                                point.at + right * (0.5 * width),
+                            ],
+                        )
+                    }
+                    Facing::Up => (Vec3::Y, [point.at, point.at + Vec3::Y * width]),
+                };
+                let k = surface.positions.len() as u32;
+                surface.positions.extend(sides.map(|p| p.to_array()));
+                surface
+                    .normals
+                    .extend([right.cross(axis).normalize_or(Vec3::Y).to_array(); 2]);
+                // Like Ribbon, V reaches zero at the last point.
+                let v = repeats * (1. - along / length);
+                surface.uvs.extend([[0., v], [1., v]]);
+                colors.extend([point.tint.to_f32_array(); 2]);
+                if i > 0 {
+                    indices.extend([k - 2, k - 1, k, k, k - 1, k + 1]);
+                }
+                along += point.at.distance(next);
+            }
+        }
+        surface.write(mesh);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+        mesh.insert_indices(Indices::U32(indices));
+    }
+
     // Unlike a camera-facing ribbon, both edges stay in the actual swing
     // plane. UV.x spans the blade, UV.y runs from the leading edge to the tail.
     fn sector(&mut self, config: &Geometry, angle: f32) {
@@ -778,6 +970,7 @@ mod tests {
         trajectory: None,
         lines: None,
         sprites: None,
+        path: None,
         sweep: None,
         inner_radius: None,
         target: None,
@@ -1262,6 +1455,64 @@ mod tests {
         assert!(draw(&mut layer, &lines));
         assert_eq!(layer.vertices().len(), 4);
         assert!(layer.center(1).abs_diff_eq(Vec3::NEG_Z, 1e-6));
+    }
+
+    #[test]
+    fn a_path_shares_edges_closes_loops_and_keeps_strips_apart() {
+        let mut path = MagicFxPath::default();
+        let square = [
+            Vec3::ZERO,
+            Vec3::X * 2.,
+            Vec3::new(2., 0., 2.),
+            Vec3::Z * 2.,
+        ];
+        path.begin(true);
+        for p in square.into_iter().chain([Vec3::ZERO]) {
+            path.point(p, 1., Color::WHITE); // the repeated first point must not add an edge
+        }
+        path.begin(false);
+        for x in [5., 5., 7., f32::NAN] {
+            path.point(Vec3::X * x, 0.5, Color::WHITE); // one duplicate and one bad point are dropped
+        }
+        path.begin(true); // an empty strip draws nothing
+        let config = Geometry {
+            width: 0.4,
+            tile: 3.,
+            facing: Facing::Up,
+            ..default()
+        };
+        let mut layer = Layer::default();
+        assert!(layer.update(
+            Path,
+            &config,
+            GeometryFrame {
+                path: Some(&path),
+                ..FRAME
+            }
+        ));
+        let mesh = layer.meshes.get(&layer.mesh.0).unwrap();
+        // Five rows around the square, two for the open strip.
+        assert_eq!(layer.vertices().len(), 2 * (5 + 2));
+        assert_eq!(mesh.indices().unwrap().len(), 6 * (4 + 1));
+        assert_eq!(layer.vertices()[0], layer.vertices()[8]);
+        assert_eq!(layer.vertices()[1], [0., 0.4, 0.]);
+        assert_eq!(layer.vertices()[11], [5., 0.2, 0.]);
+        let Some(VertexAttributeValues::Float32x2(uvs)) = mesh.attribute(Mesh::ATTRIBUTE_UV_0)
+        else {
+            panic!()
+        };
+        // Eight metres of loop round to three whole repeats, so the texture has no seam.
+        assert_eq!((uvs[0][1], uvs[8][1]), (3., 0.));
+
+        path.clear();
+        assert!(!layer.update(
+            Path,
+            &config,
+            GeometryFrame {
+                path: Some(&path),
+                ..FRAME
+            }
+        ));
     }
 
     #[test]

@@ -1,4 +1,7 @@
-use crate::MAGIC_FX_SHADER_HANDLE;
+use crate::{
+    GROUND_SHADER_HANDLE, MAGIC_FX_SHADER_HANDLE,
+    ground::{FIELD_HANDLE, GroundUniforms},
+};
 use bevy::{
     material::{AlphaMode, OpaqueRendererMethod},
     mesh::MeshVertexBufferLayoutRef,
@@ -7,7 +10,8 @@ use bevy::{
         Asset, Handle, Image, LinearRgba, Reflect, ReflectDefault, StandardMaterial, UVec2, Vec2,
     },
     render::render_resource::{
-        AsBindGroup, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError,
+        AsBindGroup, CompareFunction, Face, RenderPipelineDescriptor, ShaderType,
+        SpecializedMeshPipelineError,
     },
     shader::{ShaderDefVal, ShaderRef},
 };
@@ -231,6 +235,7 @@ impl Default for MagicFxMaterialUniforms {
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
 #[reflect(Default)]
+#[bind_group_data(MagicFxMaterialKey)]
 pub struct MagicFxMaterialBase {
     #[uniform(100)]
     pub custom_uniforms: MagicFxMaterialUniforms,
@@ -240,6 +245,36 @@ pub struct MagicFxMaterialBase {
     #[texture(103)]
     #[sampler(104)]
     pub masking_texture: Option<Handle<Image>>,
+    /// Set during playback for `GroundProjector` layers. Leave these at their defaults.
+    #[uniform(105)]
+    pub ground: GroundUniforms,
+    #[texture(107)]
+    #[sampler(108)]
+    pub ground_field: Option<Handle<Image>>,
+    pub projected: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MagicFxMaterialKey {
+    projected: bool,
+}
+
+impl From<&MagicFxMaterialBase> for MagicFxMaterialKey {
+    fn from(material: &MagicFxMaterialBase) -> Self {
+        Self {
+            projected: material.projected,
+        }
+    }
+}
+
+/// Switch a layer's private material to the ground shader.
+pub(crate) fn project(material: &mut MagicFxMaterial) {
+    material.extension.projected = true;
+    material.extension.ground_field = Some(FIELD_HANDLE);
+    // Darken and brighten the ground in a single draw.
+    material.base.alpha_mode = AlphaMode::Premultiplied;
+    material.base.unlit = true;
 }
 
 impl MagicFxMaterialBase {
@@ -283,8 +318,19 @@ impl MaterialExtension for MagicFxMaterialBase {
         _pipeline: &MaterialExtensionPipeline,
         descriptor: &mut RenderPipelineDescriptor,
         _layout: &MeshVertexBufferLayoutRef,
-        _key: MaterialExtensionKey<Self>,
+        key: MaterialExtensionKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
+        if key.bind_group_data.projected {
+            // Draw the far side of the box, whatever stands in front of it: the box
+            // still covers its pixels when the camera is inside.
+            descriptor.primitive.cull_mode = Some(Face::Front);
+            if let Some(depth) = &mut descriptor.depth_stencil {
+                depth.depth_compare = Some(CompareFunction::Always);
+            }
+            if let Some(fragment) = &mut descriptor.fragment {
+                fragment.shader = GROUND_SHADER_HANDLE;
+            }
+        }
         // The prepass normals belong to the background. Also skip Bevy's refraction
         // sample: we need its scene copy, but calculate our own distorted UVs.
         if let Some(fragment) = &mut descriptor.fragment {

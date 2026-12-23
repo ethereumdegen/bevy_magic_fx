@@ -1,6 +1,6 @@
 [package]
 name = "bevy_magic_fx"
-version = "0.20.1"
+version = "0.21.0"
 license = "MIT"
 description = "Data-driven mesh effects, keyframes and procedural spell geometry for Bevy"
 repository = "https://github.com/ethereumdegen/bevy_magic_fx"

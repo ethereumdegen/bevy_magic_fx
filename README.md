@@ -1,6 +1,6 @@
 # Bevy Magic FX
 
-Author mesh effects in RON and play them in Bevy. Version **0.20.1** targets **Bevy 0.20.1** and **bevy_materialize 0.12**. The library has no editor or GUI dependency of its own.
+Author mesh effects in RON and play them in Bevy. Version **0.21.0** targets **Bevy 0.20.1** and **bevy_materialize 0.12**. The library has no editor or GUI dependency of its own.
 
 ```sh
 cargo run --example basic
@@ -14,7 +14,7 @@ The [example](examples/basic.rs) renders [a storm](assets/storm.magicfx.ron) wit
 ```toml
 [dependencies]
 bevy = "0.20.1"
-bevy_magic_fx = "0.20.1"
+bevy_magic_fx = "0.21.0"
 bevy_materialize = "0.12"
 ```
 
@@ -93,7 +93,28 @@ fn cast(commands: &mut Commands, spell: &MagicFxVariant, hand: Entity, target: E
 | `Emitter` | `count`, `speed`, `gravity`, `width`; optional `points` (two or more nonzero local offsets) launch particles outward from a shell or ring, cycling through the offsets in order |
 | `GroundDecal` | `radius`, `decal_offset`; local XZ quad, not a terrain projector |
 | `GroundDisc` | `radius`, `inner_radius` (default zero), `segments` (3–256), `decal_offset`; an XZ disc or annulus. `fx.set_inner_radius(Some(r))` overrides the local hole radius; `None` restores the recipe. Values outside `0 <= r < radius` hide the layer. |
+| `GroundProjector` | `ground`; paints a sharp shape onto slopes, stairs and caves. See [Ground shapes](#ground-shapes). Needs `DepthPrepass`. |
+| `Path` | `width`, `facing`, `tile`; attach `MagicFxPath` to the root. Before `MagicFxSet`, call `clear()`, `begin(closed)` and `point(position, width, tint)` for each local point. Unlike `Lines`, points share edges, so a texture flows along the whole strip. `facing: Up` stands the strip on its points like a curtain. `tile` is the length of one texture repeat. |
 | `Sprites` | Attach `MagicFxSprites` to the root. Before `MagicFxSet`, call `clear()` then `sprite(center, scale, tint)` for each local point. Camera-facing quads share one mesh per layer; `width` scales each sprite. |
+
+### Ground shapes
+
+`GroundProjector` reads the depth prepass and paints whatever ground is inside its box. It uses the same technique as Bevy's `ForwardDecal`, but a flat decal quad clips on slopes and stairs. One draw darkens the ground and adds light, so marks stay readable on snow.
+
+```ron
+(shader_variant_name: "solid", fx_style: GroundProjector, end_time_offset: 1.,
+    geometry: (ground: (shape: Disc(radius: 3.), pattern: Cracks, tile: 1.05,
+        edge: 0.045, hot: (red: 5.5, green: 2.1, blue: 0.25, alpha: 1.), glow: 0.55, body: 1.05, shade: 0.9)))
+```
+
+- Shapes: `Disc`, `Ring`, `Lane`, `Cone` and `Wedge`. The last three extend toward local −Z. `GroundShape::signed_distance` is the drawn boundary, for checking against a hit test.
+- Patterns: `None`, `Flow`, `Cracks`, `Bubbles`, `Ripples`, `Chevrons`, `Frost` and `Texture`. All but `Texture` are procedural.
+- Widths (`edge`, `glow`, `spill`, `front`, `wake`, `tile`) are world units and ignore the effect's scale. `height` is the reach above and below the origin.
+- Attach `MagicFxGround` to the root to set the `shape`, a moving `front` (0–1), the pattern `clock` and a translucent `surface` height, such as water, for each cast.
+- Surfaces steeper than `slope` are skipped. To keep marks off actors, refill the `MagicFxBodies` resource before `MagicFxSet` with each actor's feet and reach. A shape avoids its 12 closest bodies.
+- The layer always blends premultiplied and unlit, whatever its material says.
+
+[`examples/telegraphs.rs`](examples/telegraphs.rs) has ready-made looks: `cargo run --example telegraphs`, or add `-- --out DIR` to render PNGs offscreen.
 
 For a custom material `M`, add `instance_material::<M>` alongside `MaterialPlugin::<M>` to give each layer a private copy. After `MagicFxSet`, query `MeshMaterial3d<M>` and `MagicFxSample` on the child for its local `age`, `progress` and `tint`. Hidden layers retain their last sample. Other generic materials share the registered prototype.
 

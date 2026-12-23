@@ -7,10 +7,13 @@ use bevy::{light::NotShadowCaster, platform::collections::HashSet, prelude::*};
 use bevy_materialize::{generic_material::GenericMaterial3d, prelude::GenericMaterial};
 
 use crate::{
-    geometry::{GeometryFrame, GeometryState, MagicFxLines, MagicFxSprites, MagicFxTrajectory},
+    geometry::{
+        GeometryFrame, GeometryState, MagicFxLines, MagicFxPath, MagicFxSprites, MagicFxTrajectory,
+    },
+    ground::{MagicFxBodies, MagicFxGround},
     magic_fx_beam::MagicFxBeamComponent,
     magic_fx_variant::{MagicFxInstance, MagicFxStyle, MagicFxVariant, Variation},
-    magicfx_material::{MagicFxMaterial, MagicFxMaterialUniforms},
+    magicfx_material::{MagicFxMaterial, MagicFxMaterialUniforms, project},
     util::{lerp_colors, lerp_euler_transforms},
 };
 
@@ -244,7 +247,8 @@ impl Layer {
 /// Supply `Time` and `Assets` for `Mesh`, `GenericMaterial` and `MagicFxMaterial`.
 /// Already installed by [`crate::MagicFxPlugin`].
 pub fn playback_plugin(app: &mut App) {
-    app.add_message::<MagicFxInstanceChildAdded>()
+    app.init_resource::<MagicFxBodies>()
+        .add_message::<MagicFxInstanceChildAdded>()
         .add_message::<MagicFxMarker>()
         .add_systems(
             Update,
@@ -421,6 +425,9 @@ fn bind_materials(
             if !instance.layer.tracks.screen_distortion.is_empty() {
                 material.base.specular_transmission = 1.;
             }
+            if instance.layer.fx_style == MagicFxStyle::GroundProjector {
+                project(&mut material);
+            }
             child.insert((
                 Baseline(material.extension.custom_uniforms),
                 MeshMaterial3d(materials.add(material)),
@@ -543,11 +550,14 @@ fn sample_layers(
             Option<&MagicFxTrajectory>,
             Option<&MagicFxLines>,
             Option<&MagicFxSprites>,
+            Option<&MagicFxPath>,
+            Option<&MagicFxGround>,
         ),
         Without<Layer>,
     >,
     globals: Query<&GlobalTransform>,
     cameras: Query<&GlobalTransform, With<MagicFxBillboardTarget>>,
+    bodies: Res<MagicFxBodies>,
     mut layers: Query<
         (
             &Layer,
@@ -580,7 +590,7 @@ fn sample_layers(
         manual,
     ) in &mut layers
     {
-        let Ok((fx, root_pose, owner, beam, trajectory, lines, sprites)) =
+        let Ok((fx, root_pose, owner, beam, trajectory, lines, sprites, path, ground)) =
             roots.get(parent.parent())
         else {
             continue;
@@ -600,6 +610,7 @@ fn sample_layers(
             continue;
         };
         let mut visible = true;
+        let mut projection = None;
         if !manual {
             if style != MagicFxStyle::Standard {
                 let root = owner
@@ -609,6 +620,15 @@ fn sample_layers(
                         |global| global.mul_transform(*root_pose),
                     );
                 if let Some(mut state) = state {
+                    if style == MagicFxStyle::GroundProjector {
+                        let look = &instance.layer.geometry.ground;
+                        projection = look.project(ground, root.scale(), &mut pose, age);
+                        if let Some(projection) = &mut projection {
+                            let center = root.transform_point(pose.translation);
+                            let extent = 0.5 * (root.scale() * pose.scale).xz().length();
+                            projection.avoid(&bodies, center, extent);
+                        }
+                    }
                     let frame = GeometryFrame {
                         root,
                         trajectory,
@@ -616,6 +636,7 @@ fn sample_layers(
                         inner_radius: fx.inner_radius,
                         lines,
                         sprites,
+                        path,
                         target: fx
                             .target
                             .and_then(|id| globals.get(id).ok())
@@ -633,7 +654,7 @@ fn sample_layers(
                         &mut pose,
                         &mut mesh,
                         &mut meshes,
-                    );
+                    ) && (style != MagicFxStyle::GroundProjector || projection.is_some());
                 } else if let Some(camera) = camera {
                     let local = root.rotation().inverse();
                     let mut direction =
@@ -666,9 +687,17 @@ fn sample_layers(
         if visible
             && let Some(handle) = material
             && let Some(current) = materials.get(handle)
-            && current.extension.custom_uniforms != uniforms
         {
-            materials.get_mut(handle).unwrap().extension.custom_uniforms = uniforms;
+            let mut ground = projection.unwrap_or(current.extension.ground);
+            if projection.is_some() {
+                let light = uniforms.tint_color * uniforms.emissive_intensity;
+                ground.tint = light.with_alpha(uniforms.tint_color.alpha);
+            }
+            if current.extension.custom_uniforms != uniforms || current.extension.ground != ground {
+                let mut material = materials.get_mut(handle).unwrap();
+                material.extension.custom_uniforms = uniforms;
+                material.extension.ground = ground;
+            }
         }
     }
 }

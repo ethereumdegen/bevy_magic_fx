@@ -151,6 +151,10 @@ pub enum MagicFxStyle {
     GroundDisc,
     Lines,
     Sprites,
+    /// Paint `geometry.ground` onto the scene. Needs `DepthPrepass` on the camera.
+    GroundProjector,
+    /// Continuous strips through the points of a `MagicFxPath` on the root.
+    Path,
 }
 
 #[derive(Debug, Clone)]
